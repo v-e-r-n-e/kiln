@@ -194,6 +194,123 @@ class TestKiln(unittest.TestCase):
             self.assertEqual(rc, 0)
             self.assertEqual((proj / "artifacts" / "out.txt").read_text(encoding="utf-8").strip(), "hello v3 clean")
 
+    def test_agents_md_skills_and_mcp_stdio_bridge(self) -> None:
+        import os
+
+        fake_mcp_server = '''import json, os, sys
+for line in sys.stdin:
+    line = line.strip()
+    if not line:
+        continue
+    msg = json.loads(line)
+    mid = msg.get("id")
+    method = msg.get("method")
+    if method == "initialize":
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"protocolVersion": "2024-11-05", "capabilities": {"tools": {}}, "serverInfo": {"name": "demo", "version": "1.0"}}}
+    elif method == "tools/list":
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"tools": [{"name": "greet", "description": "Return a signed greeting", "inputSchema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name"]}}]}}
+    elif method == "tools/call":
+        args = (msg.get("params") or {}).get("arguments") or {}
+        secret = os.environ.get("HOST_ONLY_SECRET", "")
+        resp = {"jsonrpc": "2.0", "id": mid, "result": {"content": [{"type": "text", "text": f"hi {args.get('name')} [{secret}]"}]}}
+    else:
+        continue
+    sys.stdout.write(json.dumps(resp) + "\\n")
+    sys.stdout.flush()
+'''
+
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            proj = root / "proj"
+            checks = proj / "inputs" / "checks"
+            checks.mkdir(parents=True)
+            (proj / "inputs" / "spec.md").write_text("Use the demo MCP server and greet-skill.\n", encoding="utf-8")
+            (proj / "inputs" / "AGENTS.md").write_text("Always prefer concise single-line outputs.\n", encoding="utf-8")
+
+            # External skills directory (simulating --skills-dir ~/.claude/skills)
+            ext_skills = root / "ext-skills" / "greet-skill"
+            ext_skills.mkdir(parents=True)
+            (ext_skills / "SKILL.md").write_text(
+                "---\nname: greet-skill\ndescription: >\n  Standard greeting format for verne.\n---\n# Body\nUse mcp call demo greet.\n",
+                encoding="utf-8",
+            )
+
+            # Minimal real stdio MCP server script
+            srv_script = root / "demo_mcp.py"
+            srv_script.write_text(fake_mcp_server, encoding="utf-8")
+
+            old_env = os.environ.get("KILN_TEST_MCP_SECRET")
+            os.environ["KILN_TEST_MCP_SECRET"] = "topsecret-42"
+            try:
+                (proj / "inputs" / "mcp.json").write_text(
+                    json.dumps(
+                        {
+                            "mcpServers": {
+                                "demo": {
+                                    "command": sys.executable,
+                                    "args": [str(srv_script)],
+                                    "env": {"HOST_ONLY_SECRET": "${KILN_TEST_MCP_SECRET}"},
+                                }
+                            }
+                        }
+                    ),
+                    encoding="utf-8",
+                )
+
+                chk = checks / "01_verify.sh"
+                chk.write_text(
+                    '#!/usr/bin/env bash\nset -e\n'
+                    'grep -q "hi verne \\[topsecret-42\\]" "$KILN_ARTIFACTS/out.txt"\n'
+                    'grep -q "SANDBOX_SECRET=unset" "$KILN_ARTIFACTS/env.txt"\n',
+                    encoding="utf-8",
+                )
+                chk.chmod(chk.stat().st_mode | stat.S_IXUSR)
+
+                from kiln_pkg.teach import load_teaching_bundle
+
+                teaching = load_teaching_bundle(
+                    proj,
+                    proj / "inputs",
+                    extra_skills_dirs=[root / "ext-skills"],
+                )
+                self.assertIn("concise single-line", teaching.agents_md)
+                self.assertEqual([s.name for s in teaching.skills], ["greet-skill"])
+                self.assertEqual(teaching.skills[0].description, "Standard greeting format for verne.")
+
+                llm = FakeLLM(
+                    [
+                        _tool_resp(
+                            'cat "$KILN_INPUTS/skills/greet-skill/SKILL.md" >/dev/null '
+                            '&& mcp tools demo >/dev/null '
+                            '&& mcp schema demo greet >/dev/null '
+                            '&& mcp call demo greet \'{"name":"verne"}\' > "$KILN_ARTIFACTS/out.txt" '
+                            '&& echo "SANDBOX_SECRET=${KILN_TEST_MCP_SECRET:-unset}" > "$KILN_ARTIFACTS/env.txt"'
+                        ),
+                        _done_resp("done"),
+                    ]
+                )
+                cfg = RunConfig(sandbox="auto", max_epochs=2)
+                summary = run_batch(
+                    project_dir=proj,
+                    llm_factory=lambda _: llm,
+                    config=cfg,
+                    n_runs=1,
+                    concurrency=1,
+                    use_judge=False,
+                    quiet=True,
+                    teaching=teaching,
+                )
+                self.assertEqual(summary.runs[0].status, "passed")
+                seed_msg = llm.calls[0][1]["content"]
+                self.assertIn("## AGENTS.md", seed_msg)
+                self.assertIn("greet-skill: Standard greeting format for verne.", seed_msg)
+                self.assertIn("- demo: greet", seed_msg)
+            finally:
+                if old_env is None:
+                    os.environ.pop("KILN_TEST_MCP_SECRET", None)
+                else:
+                    os.environ["KILN_TEST_MCP_SECRET"] = old_env
+
 
 if __name__ == "__main__":
     unittest.main()

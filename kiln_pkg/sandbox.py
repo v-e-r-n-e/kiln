@@ -21,6 +21,9 @@ import uuid
 from dataclasses import dataclass
 from pathlib import Path
 
+from .mcp import write_mcp_cli
+from .teach import SkillInfo
+
 
 @dataclass
 class ExecResult:
@@ -211,6 +214,8 @@ class Sandbox:
         max_output_chars: int = 4000,
         cpus: int = 2,
         memory: str = "2g",
+        extra_skills: list[SkillInfo] | None = None,
+        mcp_socket: Path | None = None,
     ) -> None:
         self.backend = detect_sandbox_backend(backend)
         self.host_inputs = inputs_dir.resolve()
@@ -223,12 +228,15 @@ class Sandbox:
         self.max_output_chars = max_output_chars
         self.cpus = cpus
         self.memory = memory
+        self.extra_skills = extra_skills or []
+        self.host_mcp_socket = mcp_socket.resolve() if mcp_socket else None
 
         self.run_root = self.host_work.parent
         self.host_tmp = (self.run_root / ".tmp").resolve()
         self.host_ro_inputs = (self.run_root / ".inputs_ro").resolve()
         self.host_meta = (self.host_work / ".kiln").resolve()
         self.host_out_dir = (self.host_meta / "out").resolve()
+        self.host_bin_dir = (self.host_meta / "bin").resolve()
         self.host_cwd_file = (self.host_meta / "cwd").resolve()
 
         self._container_name: str | None = None
@@ -240,13 +248,17 @@ class Sandbox:
             self.work_path = "/work"
             self.artifacts_path = "/artifacts"
             self.out_path = "/work/.kiln/out"
+            self.bin_path = "/work/.kiln/bin"
             self.cwd_file_path = "/work/.kiln/cwd"
+            self.mcp_socket_path = "/run/kiln-mcp.sock" if self.host_mcp_socket else None
         else:
             self.inputs_path = str(self.host_ro_inputs)
             self.work_path = str(self.host_work)
             self.artifacts_path = str(self.host_artifacts)
             self.out_path = str(self.host_out_dir)
+            self.bin_path = str(self.host_bin_dir)
             self.cwd_file_path = str(self.host_cwd_file)
+            self.mcp_socket_path = str(self.host_mcp_socket) if self.host_mcp_socket else None
 
     def start(self) -> None:
         self.host_work.mkdir(parents=True, exist_ok=True)
@@ -254,6 +266,8 @@ class Sandbox:
         self.host_tmp.mkdir(parents=True, exist_ok=True)
         self.host_out_dir.mkdir(parents=True, exist_ok=True)
         self.host_cwd_file.write_text(self.work_path, encoding="utf-8")
+        if self.host_mcp_socket:
+            write_mcp_cli(self.host_bin_dir)
 
         # Initialize git repo in work/ so every epoch has clean diffs and history.
         if not (self.host_work / ".git").exists():
@@ -296,10 +310,34 @@ class Sandbox:
         elif self.backend == "docker":
             self._start_docker()
         else:
-            # Make an isolated read-only snapshot of inputs/ so host/local cannot mutate originals.
-            _copy_readonly_tree(self.host_inputs, self.host_ro_inputs)
+            # Make an isolated read-only snapshot of inputs/ (plus any external skills).
+            self._stage_ro_inputs_and_skills()
             if self.backend == "seatbelt":
                 self._write_seatbelt_profile()
+
+    def _stage_ro_inputs_and_skills(self) -> None:
+        if self.host_ro_inputs.exists():
+            _make_writable_tree(self.host_ro_inputs)
+            shutil.rmtree(self.host_ro_inputs)
+        shutil.copytree(self.host_inputs, self.host_ro_inputs)
+        if self.extra_skills:
+            skills_dst = self.host_ro_inputs / "skills"
+            skills_dst.mkdir(parents=True, exist_ok=True)
+            for sk in self.extra_skills:
+                target = skills_dst / sk.host_dir.name
+                if not target.exists():
+                    shutil.copytree(sk.host_dir, target)
+        # Lock entire staged inputs tree read-only.
+        for root, dirs, files in os.walk(self.host_ro_inputs, topdown=False):
+            for f in files:
+                p = Path(root) / f
+                p.chmod(p.stat().st_mode & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+            for d in dirs:
+                p = Path(root) / d
+                p.chmod(p.stat().st_mode & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH))
+        self.host_ro_inputs.chmod(
+            self.host_ro_inputs.stat().st_mode & ~(stat.S_IWUSR | stat.S_IWGRP | stat.S_IWOTH)
+        )
 
     def _start_apple_container(self) -> None:
         container_bin = _which("container") or "container"
@@ -324,6 +362,19 @@ class Sandbox:
             "--mount",
             f"type=bind,source={self.host_artifacts},target=/artifacts",
         ]
+        for sk in self.extra_skills:
+            if not str(sk.host_dir).startswith(str(self.host_inputs)):
+                cmd += [
+                    "--mount",
+                    f"type=bind,source={sk.host_dir},target=/inputs/skills/{sk.host_dir.name},readonly",
+                ]
+        if self.host_mcp_socket:
+            cmd += [
+                "--publish-socket",
+                f"{self.host_mcp_socket}:/run/kiln-mcp.sock",
+                "-e",
+                "KILN_MCP_SOCKET=/run/kiln-mcp.sock",
+            ]
         if not self.allow_network:
             cmd += ["--network", "none"]
         for k, v in NONINTERACTIVE_ENV.items():
@@ -367,6 +418,19 @@ class Sandbox:
             "--mount",
             f"type=bind,source={self.host_artifacts},target=/artifacts",
         ]
+        for sk in self.extra_skills:
+            if not str(sk.host_dir).startswith(str(self.host_inputs)):
+                cmd += [
+                    "--mount",
+                    f"type=bind,source={sk.host_dir},target=/inputs/skills/{sk.host_dir.name},readonly",
+                ]
+        if self.host_mcp_socket:
+            cmd += [
+                "--mount",
+                f"type=bind,source={self.host_mcp_socket},target=/run/kiln-mcp.sock",
+                "-e",
+                "KILN_MCP_SOCKET=/run/kiln-mcp.sock",
+            ]
         if not self.allow_network:
             cmd += ["--network", "none"]
         for k, v in NONINTERACTIVE_ENV.items():
@@ -407,6 +471,9 @@ class Sandbox:
         ]
         if not self.allow_network:
             lines.append("(deny network*)")
+            if self.host_mcp_socket:
+                sock_str = esc(self.host_mcp_socket)
+                lines.append(f'(allow network-outbound (remote unix-socket (path-literal "{sock_str}")))')
         profile_path = self.run_root / ".sandbox.sb"
         profile_path.write_text("\n".join(lines) + "\n", encoding="utf-8")
         self._seatbelt_profile = profile_path
@@ -420,8 +487,14 @@ class Sandbox:
         if self.backend in ("seatbelt", "local"):
             tmp_q = shlex.quote(str(self.host_tmp))
             tmp_export = f"export TMPDIR={tmp_q}\nexport HOME={tmp_q}\n"
+        mcp_export = ""
+        if self.mcp_socket_path:
+            bin_q = shlex.quote(self.bin_path)
+            sock_q = shlex.quote(self.mcp_socket_path)
+            mcp_export = f'export PATH={bin_q}:"$PATH"\nexport KILN_MCP_SOCKET={sock_q}\n'
         return (
             f"{tmp_export}"
+            f"{mcp_export}"
             f'__kiln_cwd="$(cat {cwd_q} 2>/dev/null || echo {work_q})"\n'
             f'cd "$__kiln_cwd" 2>/dev/null || cd {work_q}\n'
             f"{command}\n"

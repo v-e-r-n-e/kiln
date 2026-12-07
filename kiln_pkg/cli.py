@@ -14,6 +14,7 @@ from . import DEFAULT_BASE_URL, DEFAULT_MODEL, __version__
 from .batch import BatchSummary, JudgeResult, render_summary_table, run_batch
 from .llm import LLMClient, LLMError
 from .runner import CheckResult, RunConfig, RunSummary
+from .teach import load_teaching_bundle
 
 
 SPEC_TEMPLATE = """# Specification
@@ -26,6 +27,14 @@ Describe the deliverable(s) you want produced in `artifacts/`.
 
 ## Taste / Quality
 - Prefer simple, readable, zero-bloat solutions.
+"""
+
+AGENTS_TEMPLATE = """# AGENTS.md
+
+Project-wide conventions, taste rules, and patterns enforced across Builder, Breaker, and Judge passes.
+
+- Prefer small, idiomatic, zero-dependency code where practical.
+- Always test edge cases before stopping.
 """
 
 CHECK_TEMPLATE = """#!/usr/bin/env bash
@@ -41,12 +50,18 @@ def cmd_init(args: argparse.Namespace) -> int:
     target = Path(args.dir).resolve()
     inputs_dir = target / "inputs"
     checks_dir = inputs_dir / "checks"
+    skills_dir = inputs_dir / "skills"
     checks_dir.mkdir(parents=True, exist_ok=True)
+    skills_dir.mkdir(parents=True, exist_ok=True)
     (target / "artifacts").mkdir(parents=True, exist_ok=True)
 
     spec_file = inputs_dir / "spec.md"
     if not spec_file.exists():
         spec_file.write_text(SPEC_TEMPLATE, encoding="utf-8")
+
+    agents_file = inputs_dir / "AGENTS.md"
+    if not agents_file.exists():
+        agents_file.write_text(AGENTS_TEMPLATE, encoding="utf-8")
 
     check_file = checks_dir / "01_basic.sh"
     if not check_file.exists():
@@ -54,9 +69,10 @@ def cmd_init(args: argparse.Namespace) -> int:
         check_file.chmod(check_file.stat().st_mode | stat.S_IXUSR | stat.S_IXGRP | stat.S_IXOTH)
 
     print(f"Initialized kiln project at {target}")
-    print(f"  1. Edit {spec_file}")
+    print(f"  1. Edit {spec_file} and {agents_file}")
     print(f"  2. Add executable checks in {checks_dir}")
-    print(f"  3. Run: kiln run {target} -n 10 -j 5")
+    print(f"  3. (Optional) Add skills in {skills_dir}/<name>/SKILL.md or MCP servers in {inputs_dir / 'mcp.json'}")
+    print(f"  4. Run: kiln run {target} -n 10 -j 5")
     return 0
 
 
@@ -111,6 +127,14 @@ def cmd_run(args: argparse.Namespace) -> int:
     judge_client = LLMClient(model=judge_model, base_url=base_url, temperature=0.1)
     use_judge = False if args.no_judge else (True if args.judge else None)
 
+    teaching = load_teaching_bundle(
+        project_dir=project_dir,
+        inputs_dir=project_dir / "inputs",
+        extra_agents_file=Path(args.agents_file).expanduser() if args.agents_file else None,
+        extra_skills_dirs=[Path(d).expanduser() for d in (args.skills_dir or [])],
+        mcp_config_path=Path(args.mcp_config).expanduser() if args.mcp_config else None,
+    )
+
     summary = run_batch(
         project_dir=project_dir,
         llm_factory=llm_factory,
@@ -120,6 +144,7 @@ def cmd_run(args: argparse.Namespace) -> int:
         use_judge=use_judge,
         judge_llm=judge_client,
         quiet=args.quiet,
+        teaching=teaching,
     )
     print()
     print(render_summary_table(summary))
@@ -239,6 +264,13 @@ def build_parser() -> argparse.ArgumentParser:
     p_run.add_argument("--cmd-timeout", type=int, default=60, help="Per-command timeout in seconds")
     p_run.add_argument("--max-output-lines", type=int, default=60, help="Max stdout lines kept in context")
     p_run.add_argument("--max-output-chars", type=int, default=4000, help="Max stdout chars kept in context")
+    p_run.add_argument("--agents-file", help="Extra AGENTS.md / instructions file to include")
+    p_run.add_argument(
+        "--skills-dir",
+        action="append",
+        help="Extra Agent Skills directory (repeatable, e.g. ~/.claude/skills)",
+    )
+    p_run.add_argument("--mcp-config", help="Path to mcp.json (default: inputs/mcp.json or project/mcp.json)")
     p_run.add_argument("--breaker", action="store_true", help="Run fresh-context adversarial Breaker pass")
     p_run.add_argument("--judge", action="store_true", help="Force LLM Judge pass")
     p_run.add_argument("--no-judge", action="store_true", help="Disable LLM Judge pass (deterministic rank only)")

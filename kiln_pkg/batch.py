@@ -13,7 +13,9 @@ from pathlib import Path
 from typing import Any
 
 from .llm import LLMClient
+from .mcp import MCPProxy
 from .runner import RunConfig, RunSummary, collect_artifact_snapshot, run_single
+from .teach import TeachingBundle, load_teaching_bundle
 
 
 @dataclass
@@ -57,10 +59,12 @@ def run_judge(
     inputs_dir: Path,
     batch_dir: Path,
     candidates: list[RunSummary],
+    agents_md: str = "",
 ) -> JudgeResult:
     """Fresh-context comparative judge over passing (or top) candidate artifacts."""
     spec_path = inputs_dir / "spec.md"
     spec_text = spec_path.read_text(encoding="utf-8", errors="replace")[:5000] if spec_path.is_file() else ""
+    agents_block = f"\n\n# AGENTS.md Conventions\n{agents_md[:2500]}" if agents_md else ""
 
     # Compare up to top 10 candidates, keeping per-candidate snapshot compact so judge context stays lean.
     per_cand_budget = max(2200, 18000 // max(len(candidates), 1))
@@ -90,7 +94,8 @@ def run_judge(
         {
             "role": "user",
             "content": (
-                f"# Specification\n{spec_text}\n\n"
+                f"# Specification\n{spec_text}"
+                f"{agents_block}\n\n"
                 f"# Candidates\n\n" + "\n\n---\n\n".join(cand_blocks)
             ),
         },
@@ -221,12 +226,16 @@ def run_batch(
     use_judge: bool | None = None,
     judge_llm: LLMClient | None = None,
     quiet: bool = False,
+    teaching: TeachingBundle | None = None,
 ) -> BatchSummary:
     """Execute N independent sandbox runs in parallel, then rank and optionally judge."""
     project_dir = project_dir.resolve()
     inputs_dir = project_dir / "inputs"
     if not inputs_dir.is_dir():
         raise FileNotFoundError(f"Missing inputs/ directory at {inputs_dir}")
+
+    if teaching is None:
+        teaching = load_teaching_bundle(project_dir, inputs_dir)
 
     batch_id = datetime.now().strftime("%Y%m%d-%H%M%S") + "-" + uuid.uuid4().hex[:4]
     batch_dir = project_dir / "runs" / batch_id
@@ -239,6 +248,20 @@ def run_batch(
         if not quiet:
             print(msg, file=sys.stderr, flush=True)
 
+    if teaching.agents_sources:
+        log_fn(f"[teach] loaded AGENTS.md ({len(teaching.agents_md)} chars)")
+    if teaching.skills:
+        log_fn(f"[teach] skills: {', '.join(s.name for s in teaching.skills)}")
+
+    shared_mcp: MCPProxy | None = None
+    if teaching.mcp_servers:
+        sock_path = Path("/tmp") / f"kiln-mcp-{batch_id[-8:]}.sock"
+        shared_mcp = MCPProxy(teaching.mcp_servers, sock_path)
+        shared_mcp.start()
+        log_fn(f"[mcp] host proxy ready: {', '.join(shared_mcp.clients.keys()) or 'none'}")
+        for srv, err in shared_mcp.startup_errors.items():
+            log_fn(f"[mcp] server '{srv}' failed to start: {err}")
+
     def _worker(i: int) -> RunSummary:
         run_id = f"run-{i:02d}"
         llm = llm_factory(i)
@@ -249,17 +272,23 @@ def run_batch(
             llm=llm,
             config=config,
             on_event=log_fn,
+            teaching=teaching,
+            mcp_proxy=shared_mcp,
         )
 
     results: list[RunSummary] = []
-    if eff_conc == 1:
-        for i in range(1, n_runs + 1):
-            results.append(_worker(i))
-    else:
-        with ThreadPoolExecutor(max_workers=eff_conc) as pool:
-            futs = [pool.submit(_worker, i) for i in range(1, n_runs + 1)]
-            for fut in as_completed(futs):
-                results.append(fut.result())
+    try:
+        if eff_conc == 1:
+            for i in range(1, n_runs + 1):
+                results.append(_worker(i))
+        else:
+            with ThreadPoolExecutor(max_workers=eff_conc) as pool:
+                futs = [pool.submit(_worker, i) for i in range(1, n_runs + 1)]
+                for fut in as_completed(futs):
+                    results.append(fut.result())
+    finally:
+        if shared_mcp is not None:
+            shared_mcp.close()
 
     # Deterministic baseline ranking.
     results.sort(key=deterministic_rank_key, reverse=True)
@@ -274,7 +303,13 @@ def run_batch(
         log_fn(f"[judge] comparing {len(judge_pool)} candidates...")
         try:
             j_client = judge_llm or llm_factory(0)
-            judge_res = run_judge(j_client, inputs_dir, batch_dir, judge_pool)
+            judge_res = run_judge(
+                j_client,
+                inputs_dir,
+                batch_dir,
+                judge_pool,
+                agents_md=teaching.agents_md,
+            )
             # Re-order judge_pool by judge ranking while keeping non-passing runs below passing ones.
             rank_pos = {rid: idx for idx, rid in enumerate(judge_res.ranking)}
             results.sort(
