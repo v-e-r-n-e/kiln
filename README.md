@@ -1,16 +1,14 @@
 # kiln
 
-A zero-chat, bash-native OS reconciler for **Best-of-N** artifact generation.
+A minimal, zero-chat, bash-native OS reconciler for **Best-of-N** artifact generation.
 
-Instead of chatting with an agent across a 150k-token context window, you operate a closed **Spec Compiler** loop:
+`kiln` does one thing: compile read-only `inputs/` (`spec.md`, `AGENTS.md`, `skills/`, `mcp.json`, `checks/`) through **N isolated OS sandboxes in parallel** and rank the resulting `artifacts/`.
 
 ```text
-existing artifact ──(kiln distill)──▶ inputs/ (spec.md + checks/)
-                                         ▲  │
-                 (kiln spec "<changes>")─┘  ├──(kiln run -n 10)──▶ runs/ (ranked by Judge)
-                                            │                             │
-                                            └────(kiln promote)───────────▼
-                                                                     artifacts/
+inputs/ (read-only)  ──▶  [ N × OS-sandboxed sawtooth bash loops ]  ──▶  runs/ (ranked)
+       ▲                                                                       │
+       └──────── evaluate artifacts & sharpen inputs/ ◄──── kiln promote ──────▼
+                                                                          artifacts/
 ```
 
 ## Core Ideas
@@ -19,36 +17,33 @@ existing artifact ──(kiln distill)──▶ inputs/ (spec.md + checks/)
 - **Read-only `inputs/` + OS sandbox:** Automatically picks Apple `container` (Linux microVM) → `docker` → macOS `seatbelt` (`sandbox-exec`) → `local`, stripping API secrets and capping/spilling large stdout to `.kiln/out/`.
 - **Trivial Best-of-N (`-n 10`):** Run 10 independent sandboxes in parallel, filter with deterministic checks, optionally run a fresh-context Breaker and comparative Judge, and promote the winner.
 
-## Install on `PATH`
+## Install
 
 ```bash
+# Put kiln on PATH
 ln -sf "$(pwd)/kiln" ~/.local/bin/kiln
-kiln --help
+
+# (Optional) Install the companion Skill so Claude Code / agy / Codex know how to
+# draft specs, distill existing repos into kiln projects, and run Best-of-N loops
+ln -sf "$(pwd)/skills/kiln" ~/.claude/skills/kiln
 ```
 
-## Full Workflow (Venice.ai + DeepSeek V4.1 Flash)
+## Quickstart (Venice.ai + DeepSeek V4.1 Flash)
 
 ```bash
 export VENICE_API_KEY="your-key"
 
-# 1a. Draft a new spec + executable checks from a short prompt
-kiln spec my-task "Build a zero-dependency CLI at artifacts/mdsql.py that queries markdown tables with SQL"
+# Inspect available DeepSeek models on Venice
+kiln models --filter deepseek
 
-# 1b. Or distill a verified spec + contract check from an existing file or repo
-kiln distill ./existing-tool.py -o my-task
+# Run the included WAL key-value store example 10 times (5 in parallel)
+kiln run examples/kvstore -n 10 -j 5 --breaker
 
-# 2. Loop on the spec until it says exactly what you want (auto-refines existing spec + checks)
-kiln spec my-task "Also support --format csv and exit non-zero on invalid SQL"
+# Inspect latest batch ranking
+kiln inspect examples/kvstore
 
-# 3. Compile 10 isolated sandboxes in parallel (5 concurrent) + rank with Judge
-kiln run my-task -n 10 -j 5 --breaker
-
-# (Shortcut: draft/refine and immediately run Best-of-10 in one command)
-kiln spec my-task "Add JSONL output mode" -n 10 -j 5
-
-# 4. Inspect latest batch and promote the winner
-kiln inspect my-task
-kiln promote my-task <batch-id>/run-03
+# Promote the winning artifact to examples/kvstore/artifacts/
+kiln promote examples/kvstore <batch-id>/run-03
 ```
 
 ## Teaching `kiln`: `AGENTS.md`, Skills, and Bash-Native MCP
@@ -92,9 +87,10 @@ Configure standard `stdio` or HTTP MCP servers in `inputs/mcp.json` (or `--mcp-c
 
 ## Commands
 - `kiln init <dir>` — scaffold `inputs/spec.md`, `inputs/AGENTS.md`, `inputs/skills/`, `inputs/checks/`
-- `kiln spec <dir> "<prompt>"` — draft or iteratively refine `inputs/spec.md` + `inputs/checks/` (optional `-n <N>` to run immediately)
-- `kiln distill <src> [-o <dir>]` — reverse-engineer `inputs/spec.md` + self-verified contract checks from an existing file or directory
 - `kiln run <dir> -n 10 -j 5` — run N isolated sandboxes in parallel, verify, and rank
 - `kiln inspect <dir> [batch]` — display ranked batch table
 - `kiln promote <dir> <batch>/<run>` — copy winning `artifacts/` to `<dir>/artifacts/`
 - `kiln models [--filter deepseek]` — list models available on the configured API
+
+## Companion Skill (`skills/kiln/SKILL.md`)
+Spec authoring and distilling existing repos into verified `kiln` projects live in [`skills/kiln/SKILL.md`](skills/kiln/SKILL.md) rather than inside the `kiln` binary—keeping `kiln` strictly a headless compiler while teaching any outer agent how to drive it.
