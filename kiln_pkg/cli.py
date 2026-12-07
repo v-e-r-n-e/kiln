@@ -14,6 +14,7 @@ from . import DEFAULT_BASE_URL, DEFAULT_MODEL, __version__
 from .batch import BatchSummary, JudgeResult, render_summary_table, run_batch
 from .llm import LLMClient, LLMError
 from .runner import CheckResult, RunConfig, RunSummary
+from .specgen import distill_spec_from_artifact, generate_or_refine_spec
 from .teach import load_teaching_bundle
 
 
@@ -224,6 +225,96 @@ def cmd_promote(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_spec(args: argparse.Namespace) -> int:
+    project_dir = Path(args.dir).resolve()
+    parts: list[str] = []
+    if args.from_file:
+        parts.append(Path(args.from_file).read_text(encoding="utf-8", errors="replace").strip())
+    if args.prompt:
+        parts.append(" ".join(args.prompt).strip())
+    if not parts and not sys.stdin.isatty():
+        parts.append(sys.stdin.read().strip())
+    prompt = "\n\n".join(p for p in parts if p)
+    if not prompt:
+        print("Error: provide a prompt, --from <file>, or pipe intent on stdin.", file=sys.stderr)
+        return 2
+
+    base_url = args.base_url or os.environ.get("KILN_BASE_URL") or DEFAULT_BASE_URL
+    model = args.model or os.environ.get("KILN_MODEL") or DEFAULT_MODEL
+    llm = LLMClient(model=model, base_url=base_url, temperature=0.2)
+
+    try:
+        res = generate_or_refine_spec(
+            project_dir=project_dir,
+            prompt=prompt,
+            llm=llm,
+            include_artifacts=not args.ignore_artifacts,
+            with_checks=not args.no_checks,
+        )
+    except Exception as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+
+    print(f"Updated {res.spec_path}")
+    for cp in res.check_paths:
+        print(f"Updated {cp}")
+    print(f"Summary: {res.summary}")
+    print(f"Tokens: {res.prompt_tokens + res.completion_tokens:,}")
+
+    if args.runs and args.runs > 0:
+        print(f"\nLaunching kiln run ({args.runs} runs)...")
+        run_argv = ["run", str(project_dir), "-n", str(args.runs), "-j", str(args.concurrency), "-m", model, "--base-url", base_url]
+        if args.breaker:
+            run_argv.append("--breaker")
+        return main(run_argv)
+
+    print(f"\nNext:\n  kiln spec {project_dir} \"<refinement>\"   # loop on spec\n  kiln run {project_dir} -n 10 -j 5      # compile Best-of-10")
+    return 0
+
+
+def cmd_distill(args: argparse.Namespace) -> int:
+    source_path = Path(args.source).resolve()
+    if not source_path.exists():
+        print(f"Error: source not found: {source_path}", file=sys.stderr)
+        return 2
+
+    if args.output:
+        project_dir = Path(args.output).resolve()
+    else:
+        stem = source_path.stem if source_path.is_file() else source_path.name
+        project_dir = (Path.cwd() / f"{stem}-kiln").resolve()
+
+    base_url = args.base_url or os.environ.get("KILN_BASE_URL") or DEFAULT_BASE_URL
+    model = args.model or os.environ.get("KILN_MODEL") or DEFAULT_MODEL
+    llm = LLMClient(model=model, base_url=base_url, temperature=0.2)
+    extra = " ".join(args.instructions or []).strip()
+
+    try:
+        res = distill_spec_from_artifact(
+            source_path=source_path,
+            project_dir=project_dir,
+            llm=llm,
+            extra_instructions=extra,
+            verify_against_source=not args.no_verify,
+        )
+    except Exception as e:
+        print(f"Error: {e}", file=sys.stderr)
+        return 1
+
+    print(f"Distilled spec -> {res.spec_path}")
+    for cp in res.check_paths:
+        print(f"Distilled check -> {cp}")
+    print(f"Summary: {res.summary}")
+    if res.self_check_passed is not None:
+        status = "PASSED" if res.self_check_passed else "FAILED"
+        print(f"Self-check against original artifact: {status}")
+        if not res.self_check_passed and res.self_check_output:
+            print(res.self_check_output[:1000], file=sys.stderr)
+    print(f"Tokens: {res.prompt_tokens + res.completion_tokens:,}")
+    print(f"\nNext:\n  kiln spec {project_dir} \"<changes>\"   # refine distilled spec\n  kiln run {project_dir} -n 10 -j 5    # re-compile Best-of-10")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(
         prog="kiln",
@@ -286,6 +377,28 @@ def build_parser() -> argparse.ArgumentParser:
     p_pro.add_argument("dir", help="Project directory")
     p_pro.add_argument("run_ref", help="Batch/run reference, e.g. 20261207-123000-abcd/run-03")
     p_pro.set_defaults(func=cmd_promote)
+
+    p_spec = sub.add_parser("spec", help="Draft or iteratively refine inputs/spec.md and inputs/checks/")
+    p_spec.add_argument("dir", help="Project directory (created if missing)")
+    p_spec.add_argument("prompt", nargs="*", help="Intent or refinement instructions (or pipe via stdin)")
+    p_spec.add_argument("--from", dest="from_file", help="Read intent/notes from a file")
+    p_spec.add_argument("-m", "--model", help=f"Model ID (default: {DEFAULT_MODEL})")
+    p_spec.add_argument("--base-url", help=f"OpenAI-compatible base URL (default: {DEFAULT_BASE_URL})")
+    p_spec.add_argument("--no-checks", action="store_true", help="Only update spec.md, do not overwrite checks/")
+    p_spec.add_argument("--ignore-artifacts", action="store_true", help="Do not include promoted artifacts/ as context")
+    p_spec.add_argument("-n", "--runs", type=int, default=0, help="Optionally launch kiln run with N runs immediately after")
+    p_spec.add_argument("-j", "--concurrency", type=int, default=5, help="Parallel workers when -n is set")
+    p_spec.add_argument("--breaker", action="store_true", help="Enable Breaker when -n is set")
+    p_spec.set_defaults(func=cmd_spec)
+
+    p_dist = sub.add_parser("distill", help="Distill a reusable inputs/spec.md + verified check from an existing artifact")
+    p_dist.add_argument("source", help="Existing artifact file or directory")
+    p_dist.add_argument("-o", "--output", help="Target kiln project directory (default: ./<name>-kiln)")
+    p_dist.add_argument("instructions", nargs="*", help="Optional focus/constraints for distillation")
+    p_dist.add_argument("-m", "--model", help=f"Model ID (default: {DEFAULT_MODEL})")
+    p_dist.add_argument("--base-url", help=f"OpenAI-compatible base URL (default: {DEFAULT_BASE_URL})")
+    p_dist.add_argument("--no-verify", action="store_true", help="Skip verifying distilled check against original artifact")
+    p_dist.set_defaults(func=cmd_distill)
 
     return p
 
