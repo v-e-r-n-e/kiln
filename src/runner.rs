@@ -404,6 +404,10 @@ fn build_epoch_seed(
     }
     if !work_files.is_empty() {
         parts.push(format!("## work/\n{}", work_files.join("\n")));
+        let work_syms = build_symbol_skeleton(work_dir, 1400);
+        if !work_syms.is_empty() {
+            parts.push(format!("## work/ symbol map\n{}", work_syms));
+        }
     }
     if !state_note.is_empty() {
         parts.push(format!("## work/STATE.md\n{}", state_note));
@@ -637,7 +641,9 @@ pub async fn run_single(
                 summary.prompt_tokens += resp.prompt_tokens;
                 summary.completion_tokens += resp.completion_tokens;
                 summary.total_tokens += resp.total_tokens;
-                let epoch_ctx_tokens = resp.prompt_tokens + resp.completion_tokens;
+                // Measure actual conversation context size (prompt_tokens), NOT ephemeral reasoning completion_tokens
+                // which are stripped from subsequent turns and would otherwise cause premature sawtooth resets!
+                let epoch_ctx_tokens = resp.prompt_tokens;
                 messages.push(resp.raw_message.clone());
 
                 if resp.tool_calls.is_empty() {

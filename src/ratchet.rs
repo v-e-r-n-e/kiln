@@ -465,7 +465,7 @@ async fn run_bar_raiser(
                 }));
             }
 
-            let ctx_tok = resp.prompt_tokens + resp.completion_tokens;
+            let ctx_tok = resp.prompt_tokens;
             if ctx_tok >= config.max_epoch_tokens {
                 // Allow one final write-out turn if new_checks/ is still empty!
                 let has_scripts = fs::read_dir(&new_checks_dir)
