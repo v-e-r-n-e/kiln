@@ -130,7 +130,10 @@ impl LLMClient {
         tools: Option<&Value>,
         temperature_override: Option<f64>,
     ) -> Result<LLMResponse> {
-        if self.api_key.is_empty() {
+        let is_remote_cloud = self.base_url.contains("venice.ai")
+            || self.base_url.contains("openai.com")
+            || self.base_url.contains("anthropic.com");
+        if self.api_key.is_empty() && is_remote_cloud {
             bail!("No API key found. Set VENICE_API_KEY (or KILN_API_KEY / OPENAI_API_KEY).");
         }
 
@@ -156,13 +159,11 @@ impl LLMClient {
         let mut last_err: Option<anyhow::Error> = None;
 
         for attempt in 0..=self.max_retries {
-            let res = self
-                .http
-                .post(&url)
-                .bearer_auth(self.api_key.as_str())
-                .json(&payload)
-                .send()
-                .await;
+            let mut req = self.http.post(&url).json(&payload);
+            if !self.api_key.is_empty() {
+                req = req.bearer_auth(self.api_key.as_str());
+            }
+            let res = req.send().await;
 
             match res {
                 Ok(resp) => {

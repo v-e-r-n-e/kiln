@@ -487,6 +487,40 @@ pub async fn run_single(
     extra_brief: String,
     quiet: bool,
 ) -> RunSummary {
+    run_single_with_ref(
+        run_id,
+        inputs_dir,
+        run_dir,
+        llm,
+        config,
+        teaching,
+        mcp_socket,
+        mcp_summary,
+        extra_checks,
+        seed_artifacts_dir,
+        None,
+        extra_brief,
+        quiet,
+    )
+    .await
+}
+
+#[allow(clippy::too_many_arguments)]
+pub async fn run_single_with_ref(
+    run_id: String,
+    inputs_dir: &Path,
+    run_dir: &Path,
+    llm: LLMClient,
+    config: &RunConfig,
+    teaching: Option<Arc<TeachingBundle>>,
+    mcp_socket: Option<PathBuf>,
+    mcp_summary: Vec<String>,
+    extra_checks: Vec<PathBuf>,
+    seed_artifacts_dir: Option<&Path>,
+    ref_champion_dir: Option<&Path>,
+    extra_brief: String,
+    quiet: bool,
+) -> RunSummary {
     let start = Instant::now();
     let work_dir = run_dir.join("work");
     let artifacts_dir = run_dir.join("artifacts");
@@ -563,7 +597,7 @@ pub async fn run_single(
         &artifacts_dir,
         teaching_arc.skills.clone(),
         extra_checks.clone(),
-        None,
+        ref_champion_dir,
         active_sock.as_deref(),
     ) {
         Ok(s) => s,

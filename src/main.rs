@@ -1,5 +1,6 @@
 //! kiln CLI — compiled Rust/Tokio OS-sandboxed bash reconciler & Monotonic Ratchet.
 
+mod evolve;
 mod llm;
 mod mcp;
 mod ratchet;
@@ -17,6 +18,7 @@ use anyhow::{bail, Result};
 use clap::{Parser, Subcommand};
 use tokio::sync::Semaphore;
 
+use crate::evolve::{render_evolve_table, run_evolve, EvolveSummary};
 use crate::llm::{LLMClient, DEFAULT_BASE_URL, DEFAULT_MODEL};
 use crate::ratchet::{render_ratchet_table, run_ratchet, RatchetSummary};
 use crate::runner::RunConfig;
@@ -183,6 +185,77 @@ enum Commands {
         /// Batch/run reference, e.g. 20261208-100524-ab1e/round-03/run-02
         run_ref: String,
     },
+    /// Run a MAP-Elites micro-agent evolutionary archive (mutation + crossover + periodic Bar-Raiser)
+    Evolve {
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+        /// Total micro-agents to spawn across the archive (e.g. 30, 100, 1000)
+        #[arg(long, default_value_t = 30)]
+        ants: usize,
+        /// Simultaneous in-flight micro-agents (e.g. 16..32 on llm-hub Flare)
+        #[arg(short = 'j', long = "concurrency", default_value_t = 8)]
+        concurrency: usize,
+        /// Max simultaneous local CPU bash/check subprocesses
+        #[arg(long)]
+        exec_slots: Option<usize>,
+        /// Max bash turns per evolutionary micro-ant (keep small: 4-8)
+        #[arg(long, default_value_t = 6)]
+        ant_turns: usize,
+        /// Trigger an Executable Bar-Raiser environmental shift every K accepted mutations (0 = off)
+        #[arg(long, default_value_t = 12)]
+        raiser_every: usize,
+        /// Pre-seed the archive from an existing artifacts/ directory
+        #[arg(long)]
+        seed_from: Option<PathBuf>,
+        /// Micro-ant model ID
+        #[arg(short = 'm', long)]
+        model: Option<String>,
+        /// Optional distinct model for Bar-Raiser & final Archive Judge
+        #[arg(long)]
+        raiser_model: Option<String>,
+        /// Gold-standard domain exemplar for Bar-Raiser & ambition lineage
+        #[arg(long, default_value = "")]
+        anchor: String,
+        /// OpenAI-compatible API base URL (e.g. http://llm-hub:8000/v1)
+        #[arg(long)]
+        base_url: Option<String>,
+        /// OS sandbox backend: auto | container | docker | seatbelt | local
+        #[arg(long, default_value = "auto")]
+        sandbox: String,
+        /// Max epoch context tokens per micro-ant
+        #[arg(long, default_value_t = 24000)]
+        max_epoch_tokens: u64,
+        /// Hard token budget across the entire evolutionary run
+        #[arg(long, default_value_t = 15_000_000)]
+        max_batch_tokens: u64,
+        /// Per-command timeout in seconds
+        #[arg(long, default_value_t = 60)]
+        cmd_timeout: u64,
+        /// Max stdout lines kept in context
+        #[arg(long, default_value_t = 100)]
+        max_output_lines: usize,
+        /// Max stdout chars kept in context
+        #[arg(long, default_value_t = 7000)]
+        max_output_chars: usize,
+        /// Extra AGENTS.md file
+        #[arg(long)]
+        agents_file: Option<PathBuf>,
+        /// Extra Agent Skills directory (repeatable)
+        #[arg(long = "skills-dir")]
+        skills_dirs: Vec<PathBuf>,
+        /// Path to mcp.json
+        #[arg(long)]
+        mcp_config: Option<PathBuf>,
+        /// Auto-promote the winning archive resident into project/artifacts/
+        #[arg(long)]
+        promote_best: bool,
+        /// Emit summary JSON to stdout
+        #[arg(long)]
+        json: bool,
+        /// Suppress live stderr logs
+        #[arg(short = 'q', long)]
+        quiet: bool,
+    },
 }
 
 fn expand_tilde(p: &Path) -> PathBuf {
@@ -232,8 +305,13 @@ fn cmd_init(dir: &Path) -> Result<()> {
 fn cmd_promote(dir: &Path, run_ref: &str) -> Result<()> {
     let project_dir = fs::canonicalize(dir)?;
     let trimmed = run_ref.trim_matches('/');
-    let src_art = if let Some((batch_id, rest)) = trimmed.split_once('/') {
-        project_dir.join("runs").join(batch_id).join(rest).join("artifacts")
+    let mut src_art = if let Some((batch_id, rest)) = trimmed.split_once('/') {
+        let direct = project_dir.join("runs").join(batch_id).join(rest).join("artifacts");
+        if direct.is_dir() {
+            direct
+        } else {
+            project_dir.join("runs").join(batch_id).join("archive").join(rest).join("artifacts")
+        }
     } else {
         let mut batches: Vec<PathBuf> = fs::read_dir(project_dir.join("runs"))?
             .flatten()
@@ -244,11 +322,18 @@ fn cmd_promote(dir: &Path, run_ref: &str) -> Result<()> {
         let latest = batches
             .last()
             .ok_or_else(|| anyhow::anyhow!("No batches found"))?;
-        latest.join(trimmed).join("artifacts")
+        let direct = latest.join(trimmed).join("artifacts");
+        if direct.is_dir() {
+            direct
+        } else {
+            latest.join("archive").join(trimmed).join("artifacts")
+        }
     };
     if !src_art.is_dir() {
-        bail!("Artifacts not found at {}", src_art.display());
+        let alt = src_art.clone();
+        bail!("Artifacts not found at {}", alt.display());
     }
+    let _ = &mut src_art;
     let dst_art = project_dir.join("artifacts");
     copy_tree_cow(&src_art, &dst_art)?;
     println!("Promoted {} -> {}", src_art.display(), dst_art.display());
@@ -277,8 +362,12 @@ fn cmd_inspect(dir: &Path, batch: Option<&str>) -> Result<()> {
         }
     };
     let raw = fs::read_to_string(batch_dir.join("summary.json"))?;
-    let summary: RatchetSummary = serde_json::from_str(&raw)?;
-    println!("{}", render_ratchet_table(&summary));
+    if let Ok(evo) = serde_json::from_str::<EvolveSummary>(&raw) {
+        println!("{}", render_evolve_table(&evo));
+    } else {
+        let summary: RatchetSummary = serde_json::from_str(&raw)?;
+        println!("{}", render_ratchet_table(&summary));
+    }
     Ok(())
 }
 
@@ -321,6 +410,120 @@ async fn real_main() -> Result<ExitCode> {
         Commands::Promote { dir, run_ref } => {
             cmd_promote(&dir, &run_ref)?;
             Ok(ExitCode::SUCCESS)
+        }
+        Commands::Evolve {
+            dir,
+            ants,
+            concurrency,
+            exec_slots,
+            ant_turns,
+            raiser_every,
+            seed_from,
+            model,
+            raiser_model,
+            anchor,
+            base_url,
+            sandbox,
+            max_epoch_tokens,
+            max_batch_tokens,
+            cmd_timeout,
+            max_output_lines,
+            max_output_chars,
+            agents_file,
+            skills_dirs,
+            mcp_config,
+            promote_best,
+            json: json_out,
+            quiet,
+        } => {
+            let url = base_url
+                .or_else(|| std::env::var("KILN_BASE_URL").ok())
+                .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
+            let ant_model = model
+                .or_else(|| std::env::var("KILN_MODEL").ok())
+                .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+            let r_model = raiser_model.unwrap_or_else(|| ant_model.clone());
+            let slots = exec_slots.unwrap_or_else(default_exec_slots).max(1);
+            let base_llm = LLMClient::new(&ant_model, &url, None, None)?;
+            let raiser_llm = base_llm.clone_with_model(&r_model, Some(0.2));
+
+            let cfg = RunConfig {
+                max_epochs: 4,
+                max_turns_per_epoch: 20,
+                max_epoch_tokens,
+                max_total_tokens: 800_000,
+                breaker: false,
+                max_breaker_rounds: 0,
+                sandbox: SandboxConfig {
+                    backend: sandbox,
+                    image: "python:3.12-slim".to_string(),
+                    allow_network: false,
+                    cmd_timeout_s: cmd_timeout,
+                    max_output_lines,
+                    max_output_chars,
+                    cpus: 2,
+                    memory: "2g".to_string(),
+                    exec_slots: Arc::new(Semaphore::new(slots)),
+                },
+            };
+
+            let project_abs = fs::canonicalize(&dir)?;
+            let extra_agents = agents_file.map(|p| expand_tilde(&p));
+            let extra_skills: Vec<PathBuf> = skills_dirs.iter().map(|p| expand_tilde(p)).collect();
+            let extra_mcp = mcp_config.map(|p| expand_tilde(&p));
+            let teaching = load_teaching_bundle(
+                &project_abs,
+                &project_abs.join("inputs"),
+                extra_agents.as_deref(),
+                &extra_skills,
+                extra_mcp.as_deref(),
+            )?;
+
+            let seed_abs = seed_from.map(|p| expand_tilde(&p));
+            let summary = run_evolve(
+                &project_abs,
+                base_llm,
+                raiser_llm,
+                cfg,
+                ants.max(1),
+                concurrency.max(1),
+                slots,
+                ant_turns.max(2),
+                raiser_every,
+                anchor,
+                seed_abs.as_deref(),
+                max_batch_tokens,
+                quiet,
+                Some(teaching),
+            )
+            .await?;
+
+            if promote_best {
+                if let Some(ref best_ant) = summary.best_ant_id {
+                    cmd_promote(&project_abs, &format!("{}/{}", summary.batch_id, best_ant))?;
+                }
+            }
+
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                println!();
+                println!("{}", render_evolve_table(&summary));
+                println!(
+                    "\nDetails: {}",
+                    project_abs
+                        .join("runs")
+                        .join(&summary.batch_id)
+                        .join("summary.md")
+                        .display()
+                );
+            }
+
+            Ok(if summary.best_ant_id.is_some() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            })
         }
         Commands::Run {
             dir,

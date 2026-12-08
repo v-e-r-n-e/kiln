@@ -270,7 +270,7 @@ fn commit_champion_snapshot(champ_repo: &Path, src_artifacts: &Path, message: &s
 }
 
 #[allow(clippy::too_many_arguments)]
-async fn run_bar_raiser(
+pub(crate) async fn run_bar_raiser(
     round_num: usize,
     inputs_dir: &Path,
     champion_dir: &Path,
@@ -562,7 +562,7 @@ async fn run_bar_raiser(
     res
 }
 
-async fn king_of_hill_judge(
+pub(crate) async fn king_of_hill_judge(
     llm: &LLMClient,
     inputs_dir: &Path,
     champion_dir: Option<&Path>,
