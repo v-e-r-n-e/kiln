@@ -62,6 +62,8 @@ pub struct BarRaiserResult {
     pub round_num: usize,
     pub tier: String,
     pub accepted_checks: Vec<String>,
+    #[serde(default)]
+    pub accepted_failures: BTreeMap<String, String>,
     pub rejected_checks: Vec<String>,
     pub critique: String,
     pub turns: usize,
@@ -293,6 +295,7 @@ async fn run_bar_raiser(
         round_num,
         tier: tier_name.to_string(),
         accepted_checks: Vec::new(),
+        accepted_failures: BTreeMap::new(),
         rejected_checks: Vec::new(),
         critique: String::new(),
         turns: 0,
@@ -504,7 +507,7 @@ async fn run_bar_raiser(
                     .push(format!("{} (syntax error: {})", cname, &syn_err[..syn_err.len().min(80)]));
                 continue;
             }
-            let (rc, _out) =
+            let (rc, fail_out) =
                 run_script_against_dir(&cand, champion_dir, inputs_dir, &config.sandbox.exec_slots)
                     .await;
             if rc == 0 {
@@ -528,6 +531,16 @@ async fn run_bar_raiser(
             let mut perms = fs::metadata(&dst)?.permissions();
             perms.set_mode(perms.mode() | 0o111);
             fs::set_permissions(&dst, perms)?;
+            let tail: String = fail_out
+                .chars()
+                .rev()
+                .take(800)
+                .collect::<String>()
+                .chars()
+                .rev()
+                .collect();
+            res.accepted_failures
+                .insert(final_name.clone(), format!("exit {}\n{}", rc, tail.trim()));
             res.accepted_checks.push(final_name);
         }
 
@@ -1213,17 +1226,24 @@ pub async fn run_ratchet(
                     }
                 }
                 if !br.critique.is_empty() || !br.accepted_checks.is_empty() {
-                    let new_list = if br.accepted_checks.is_empty() {
+                    let mut fail_blocks = Vec::new();
+                    for name in &br.accepted_checks {
+                        if let Some(diag) = br.accepted_failures.get(name) {
+                            fail_blocks.push(format!(
+                                "### {} (failed on current Champion)\n```\n{}\n```",
+                                name, diag
+                            ));
+                        } else {
+                            fail_blocks.push(format!("- {}", name));
+                        }
+                    }
+                    let new_list = if fail_blocks.is_empty() {
                         "(see critique)".to_string()
                     } else {
-                        br.accepted_checks
-                            .iter()
-                            .map(|n| format!("- {}", n))
-                            .collect::<Vec<_>>()
-                            .join("\n")
+                        fail_blocks.join("\n\n")
                     };
                     active_brief = format!(
-                        "Tier: {}\nNew verified failing checks you MUST pass without breaking any prior checks:\n{}\n\n{}",
+                        "Tier: {}\nPre-verified failing checks on the current Champion (you MUST fix these without regressing prior checks):\n\n{}\n\n## Bar-Raiser Critique\n{}",
                         br.tier, new_list, br.critique
                     );
                 }

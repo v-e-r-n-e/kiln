@@ -1,7 +1,9 @@
 //! Async sawtooth bash reconciler with in-memory trace buffering,
 //! verification gate, and optional fresh-context Breaker pass.
 
+use std::collections::hash_map::DefaultHasher;
 use std::fs;
+use std::hash::{Hash, Hasher};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -133,6 +135,97 @@ pub fn read_bounded_file(path: &Path, max_chars: usize) -> String {
         text.len(),
         path.file_name().and_then(|s| s.to_str()).unwrap_or("file")
     )
+}
+
+/// Fast, zero-dependency structural symbol map (file:line declarations) so fresh epochs
+/// start Turn 1 oriented without spawning rg/find/cat across every worker.
+pub fn build_symbol_skeleton(artifacts_dir: &Path, max_chars: usize) -> String {
+    let files = list_tree(artifacts_dir, 40);
+    if files.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    for rel in files {
+        if rel.starts_with("...") {
+            continue;
+        }
+        let fp = artifacts_dir.join(&rel);
+        let Ok(raw) = fs::read(&fp) else {
+            continue;
+        };
+        if raw.iter().take(512).any(|&b| b == 0) {
+            continue;
+        }
+        let text = String::from_utf8_lossy(&raw);
+        let mut syms = Vec::new();
+        for (idx, line) in text.lines().enumerate() {
+            let trimmed = line.trim_start();
+            let indent = line.len().saturating_sub(trimmed.len());
+            if indent > 8 {
+                continue;
+            }
+            if is_symbol_line(trimmed) {
+                let compact: String = trimmed.chars().take(100).collect();
+                syms.push(format!("  L{}: {}", idx + 1, compact));
+            }
+        }
+        if !syms.is_empty() {
+            let block = format!("{} ({} lines)\n{}\n", rel, text.lines().count(), syms.join("\n"));
+            if out.len() + block.len() > max_chars {
+                out.push_str("... [symbol map truncated]\n");
+                break;
+            }
+            out.push_str(&block);
+        }
+    }
+    out.trim_end().to_string()
+}
+
+fn is_symbol_line(t: &str) -> bool {
+    const PREFIXES: &[&str] = &[
+        "def ",
+        "async def ",
+        "class ",
+        "fn ",
+        "pub fn ",
+        "pub(crate) fn ",
+        "async fn ",
+        "pub async fn ",
+        "struct ",
+        "pub struct ",
+        "enum ",
+        "pub enum ",
+        "trait ",
+        "pub trait ",
+        "impl ",
+        "impl<",
+        "func ",
+        "type ",
+        "export function ",
+        "export async function ",
+        "export class ",
+        "export interface ",
+        "export type ",
+        "function ",
+        "interface ",
+    ];
+    PREFIXES.iter().any(|p| t.starts_with(p))
+}
+
+fn error_signature(exit_code: i32, output: &str) -> u64 {
+    let mut h = DefaultHasher::new();
+    exit_code.hash(&mut h);
+    // Hash last 400 chars (where the actual assertion/exception usually sits)
+    let tail: String = output
+        .chars()
+        .rev()
+        .take(400)
+        .collect::<String>()
+        .chars()
+        .rev()
+        .collect();
+    tail.trim().hash(&mut h);
+    h.finish()
 }
 
 pub fn collect_artifact_snapshot(artifacts_dir: &Path, max_total_chars: usize) -> String {
@@ -305,6 +398,10 @@ fn build_epoch_seed(
             artifact_files.join("\n")
         }
     ));
+    let sym_map = build_symbol_skeleton(artifacts_dir, 2200);
+    if !sym_map.is_empty() {
+        parts.push(format!("## artifacts/ symbol map (hot seed)\n{}", sym_map));
+    }
     if !work_files.is_empty() {
         parts.push(format!("## work/\n{}", work_files.join("\n")));
     }
@@ -524,6 +621,10 @@ pub async fn run_single(
             let mut soft_nudged = false;
             let soft_limit = (config.max_epoch_tokens * 4) / 5;
             let mut agent_declared_done = false;
+            let mut consecutive_failures = 0usize;
+            let mut last_err_sig: Option<u64> = None;
+            let mut repeated_err_count = 0usize;
+            let mut tunneling_reset = false;
 
             trace_buf.push(json!({"type": "epoch_start", "epoch": epoch, "seed_chars": seed.len()}).to_string());
 
@@ -583,6 +684,21 @@ pub async fn run_single(
                         r
                     };
 
+                    if res.exit_code != 0 {
+                        consecutive_failures += 1;
+                        let sig = error_signature(res.exit_code, &res.output);
+                        if last_err_sig == Some(sig) {
+                            repeated_err_count += 1;
+                        } else {
+                            last_err_sig = Some(sig);
+                            repeated_err_count = 1;
+                        }
+                    } else {
+                        consecutive_failures = 0;
+                        last_err_sig = None;
+                        repeated_err_count = 0;
+                    }
+
                     let mut tool_out = format!(
                         "{}\n[exit={} | {}s | cwd={}]",
                         res.output.trim_end(),
@@ -596,7 +712,7 @@ pub async fn run_single(
                     if !soft_nudged && epoch_ctx_tokens >= soft_limit {
                         soft_nudged = true;
                         tool_out.push_str(
-                            "\n[kiln: epoch context at 80%; reset coming soon — jot brief notes in STATE.md if needed]",
+                            "\n[kiln: epoch context at 80%; reset coming soon — if unfinished, write <=10 lines to STATE.md noting what failed and next hypothesis]",
                         );
                     }
 
@@ -620,6 +736,44 @@ pub async fn run_single(
                         })
                         .to_string(),
                     );
+
+                    if repeated_err_count >= 3 || consecutive_failures >= 5 {
+                        tunneling_reset = true;
+                        let tail: String = res
+                            .output
+                            .trim()
+                            .chars()
+                            .rev()
+                            .take(1000)
+                            .collect::<String>()
+                            .chars()
+                            .rev()
+                            .collect();
+                        gate_feedback = format!(
+                            "Early fresh-context reset triggered (detected tunneling: {} repeated / {} consecutive failing commands).\n\
+                             Re-evaluate from first principles. Last failing output (exit {}):\n```\n{}\n```",
+                            repeated_err_count, consecutive_failures, res.exit_code, tail
+                        );
+                    }
+                }
+
+                if tunneling_reset {
+                    emit(&format!(
+                        "epoch {} detected tunneling ({}x) -> early fresh-context reset",
+                        epoch,
+                        repeated_err_count.max(consecutive_failures)
+                    ));
+                    trace_buf.push(
+                        json!({
+                            "type": "tunneling_reset",
+                            "epoch": epoch,
+                            "turn": turn,
+                            "repeated_errors": repeated_err_count,
+                            "consecutive_failures": consecutive_failures,
+                        })
+                        .to_string(),
+                    );
+                    break;
                 }
 
                 if epoch_ctx_tokens >= config.max_epoch_tokens {

@@ -16,6 +16,7 @@ use tokio::sync::Semaphore;
 use crate::mcp::write_mcp_cli;
 use crate::teach::SkillInfo;
 
+#[allow(dead_code)]
 #[derive(Debug, Clone)]
 pub struct ExecResult {
     pub command: String,

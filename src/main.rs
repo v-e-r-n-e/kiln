@@ -532,6 +532,33 @@ mod tests {
         let _ = fs::remove_dir_all(&td);
     }
 
+    #[test]
+    fn test_symbol_skeleton_hot_seed() {
+        use crate::runner::build_symbol_skeleton;
+
+        let td = std::env::temp_dir().join(format!("kiln-test-sym-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(&td).unwrap();
+        fs::write(
+            td.join("kv.py"),
+            "import json\n\nclass Store:\n    def get(self, k):\n        pass\n\ndef compact(path):\n    pass\n",
+        )
+        .unwrap();
+        fs::write(
+            td.join("lib.rs"),
+            "pub struct Engine;\npub async fn run_loop() {}\n",
+        )
+        .unwrap();
+        let skel = build_symbol_skeleton(&td, 2000);
+        assert!(skel.contains("kv.py"));
+        assert!(skel.contains("L3: class Store:"));
+        assert!(skel.contains("L4: def get(self, k):"));
+        assert!(skel.contains("L7: def compact(path):"));
+        assert!(skel.contains("L1: pub struct Engine;"));
+        assert!(skel.contains("L2: pub async fn run_loop() {}"));
+        let _ = fs::remove_dir_all(&td);
+    }
+
     #[tokio::test]
     async fn test_1000_concurrent_tasks_bounded_by_exec_slots() {
         // Proves 1,000 Tokio coroutines schedule cleanly over 4 exec_slots in milliseconds!
