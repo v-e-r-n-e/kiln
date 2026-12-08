@@ -1,0 +1,318 @@
+//! Async OpenAI-compatible HTTP client with HTTP/2 connection pooling and Venice.ai defaults.
+
+use std::sync::Arc;
+use std::time::Duration;
+
+use anyhow::{anyhow, bail, Result};
+use reqwest::Client;
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
+
+pub const DEFAULT_BASE_URL: &str = "https://api.venice.ai/api/v1";
+pub const DEFAULT_MODEL: &str = "deepseek-v4-1-flash";
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ToolCall {
+    pub id: String,
+    pub name: String,
+    pub arguments: Value,
+    pub raw_arguments: String,
+}
+
+#[derive(Debug, Clone)]
+pub struct LLMResponse {
+    pub content: String,
+    pub tool_calls: Vec<ToolCall>,
+    pub prompt_tokens: u64,
+    pub completion_tokens: u64,
+    pub total_tokens: u64,
+    pub raw_message: Value,
+}
+
+#[derive(Clone)]
+pub struct LLMClient {
+    http: Client,
+    pub model: String,
+    pub base_url: String,
+    api_key: Arc<String>,
+    pub temperature: Option<f64>,
+    max_retries: usize,
+}
+
+impl LLMClient {
+    pub fn new(
+        model: impl Into<String>,
+        base_url: impl Into<String>,
+        api_key: Option<String>,
+        temperature: Option<f64>,
+    ) -> Result<Self> {
+        let http = Client::builder()
+            .pool_max_idle_per_host(128)
+            .tcp_keepalive(Duration::from_secs(30))
+            .timeout(Duration::from_secs(180))
+            .user_agent("kiln/0.2.0")
+            .build()?;
+        Ok(Self::with_http(http, model, base_url, api_key, temperature))
+    }
+
+    pub fn with_http(
+        http: Client,
+        model: impl Into<String>,
+        base_url: impl Into<String>,
+        api_key: Option<String>,
+        temperature: Option<f64>,
+    ) -> Self {
+        let key = api_key
+            .or_else(|| std::env::var("KILN_API_KEY").ok())
+            .or_else(|| std::env::var("VENICE_API_KEY").ok())
+            .or_else(|| std::env::var("OPENAI_API_KEY").ok())
+            .unwrap_or_default();
+        let base = base_url.into().trim_end_matches('/').to_string();
+        Self {
+            http,
+            model: model.into(),
+            base_url: base,
+            api_key: Arc::new(key),
+            temperature,
+            max_retries: 5,
+        }
+    }
+
+    pub fn clone_with_temp(&self, temperature: Option<f64>) -> Self {
+        Self {
+            http: self.http.clone(),
+            model: self.model.clone(),
+            base_url: self.base_url.clone(),
+            api_key: self.api_key.clone(),
+            temperature,
+            max_retries: self.max_retries,
+        }
+    }
+
+    pub fn clone_with_model(&self, model: impl Into<String>, temperature: Option<f64>) -> Self {
+        Self {
+            http: self.http.clone(),
+            model: model.into(),
+            base_url: self.base_url.clone(),
+            api_key: self.api_key.clone(),
+            temperature,
+            max_retries: self.max_retries,
+        }
+    }
+
+    pub async fn list_models(&self) -> Result<Vec<String>> {
+        let url = format!("{}/models", self.base_url);
+        let mut req = self.http.get(&url);
+        if !self.api_key.is_empty() {
+            req = req.bearer_auth(self.api_key.as_str());
+        }
+        let resp = req.send().await?;
+        let status = resp.status();
+        let text = resp.text().await?;
+        if !status.is_success() {
+            bail!("GET /models failed ({}): {}", status, &text[..text.len().min(400)]);
+        }
+        let val: Value = serde_json::from_str(&text)?;
+        let mut ids: Vec<String> = val
+            .get("data")
+            .and_then(|d| d.as_array())
+            .into_iter()
+            .flatten()
+            .filter_map(|m| m.get("id").and_then(|i| i.as_str()).map(String::from))
+            .collect();
+        ids.sort();
+        Ok(ids)
+    }
+
+    pub async fn chat(
+        &self,
+        messages: &[Value],
+        tools: Option<&Value>,
+        temperature_override: Option<f64>,
+    ) -> Result<LLMResponse> {
+        if self.api_key.is_empty() {
+            bail!("No API key found. Set VENICE_API_KEY (or KILN_API_KEY / OPENAI_API_KEY).");
+        }
+
+        let mut payload = json!({
+            "model": self.model,
+            "messages": messages,
+            "stream": false,
+        });
+        if let Some(t) = tools {
+            payload["tools"] = t.clone();
+            payload["tool_choice"] = json!("auto");
+        }
+        if let Some(temp) = temperature_override.or(self.temperature) {
+            payload["temperature"] = json!(temp);
+        }
+        if self.base_url.contains("venice.ai") {
+            payload["venice_parameters"] = json!({
+                "include_venice_system_prompt": false
+            });
+        }
+
+        let url = format!("{}/chat/completions", self.base_url);
+        let mut last_err: Option<anyhow::Error> = None;
+
+        for attempt in 0..=self.max_retries {
+            let res = self
+                .http
+                .post(&url)
+                .bearer_auth(self.api_key.as_str())
+                .json(&payload)
+                .send()
+                .await;
+
+            match res {
+                Ok(resp) => {
+                    let status = resp.status();
+                    let body = resp.text().await.unwrap_or_default();
+                    if status.is_success() {
+                        let raw: Value = serde_json::from_str(&body)
+                            .map_err(|e| anyhow!("Invalid JSON from {}: {} ({})", url, e, &body[..body.len().min(300)]))?;
+                        return parse_response(&raw, messages);
+                    }
+                    let code = status.as_u16();
+                    let err = anyhow!("HTTP {} from {}: {}", code, url, &body[..body.len().min(600)]);
+                    if matches!(code, 429 | 500 | 502 | 503 | 504) && attempt < self.max_retries {
+                        last_err = Some(err);
+                        backoff_sleep(attempt).await;
+                        continue;
+                    }
+                    return Err(err);
+                }
+                Err(e) => {
+                    last_err = Some(anyhow!("Request error to {}: {}", url, e));
+                    if attempt < self.max_retries {
+                        backoff_sleep(attempt).await;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| anyhow!("Unknown LLM error")))
+    }
+}
+
+async fn backoff_sleep(attempt: usize) {
+    let base_ms = (1000u64 << attempt.min(4)).min(16_000);
+    // Cheap deterministic-ish jitter from subsec nanos so 1,000 concurrent tasks don't retry in lockstep.
+    let jitter = (std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos() as u64)
+        .unwrap_or(0))
+        % 750;
+    tokio::time::sleep(Duration::from_millis(base_ms + jitter)).await;
+}
+
+pub fn parse_response(raw: &Value, messages: &[Value]) -> Result<LLMResponse> {
+    let choice = raw
+        .get("choices")
+        .and_then(|c| c.as_array())
+        .and_then(|arr| arr.first())
+        .ok_or_else(|| anyhow!("Empty choices in API response"))?;
+    let msg = choice.get("message").cloned().unwrap_or_else(|| json!({}));
+    let content = msg
+        .get("content")
+        .and_then(|c| c.as_str())
+        .unwrap_or("")
+        .to_string();
+
+    let mut tool_calls = Vec::new();
+    if let Some(tcs) = msg.get("tool_calls").and_then(|v| v.as_array()) {
+        for (idx, tc) in tcs.iter().enumerate() {
+            let fn_obj = tc.get("function").unwrap_or(&Value::Null);
+            let name = fn_obj
+                .get("name")
+                .and_then(|v| v.as_str())
+                .unwrap_or("bash")
+                .to_string();
+            let raw_args = match fn_obj.get("arguments") {
+                Some(Value::String(s)) => s.clone(),
+                Some(other) => other.to_string(),
+                None => "{}".to_string(),
+            };
+            let arguments = match serde_json::from_str::<Value>(&raw_args) {
+                Ok(Value::Object(map)) => Value::Object(map),
+                Ok(other) => json!({ "command": other.to_string() }),
+                Err(_) => json!({ "command": raw_args }),
+            };
+            let id = tc
+                .get("id")
+                .and_then(|v| v.as_str())
+                .map(String::from)
+                .unwrap_or_else(|| format!("call_{}", idx));
+            tool_calls.push(ToolCall {
+                id,
+                name,
+                arguments,
+                raw_arguments: raw_args,
+            });
+        }
+    }
+
+    let usage = raw.get("usage");
+    let mut prompt_tokens = usage
+        .and_then(|u| u.get("prompt_tokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let mut completion_tokens = usage
+        .and_then(|u| u.get("completion_tokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(0);
+    let mut total_tokens = usage
+        .and_then(|u| u.get("total_tokens"))
+        .and_then(|v| v.as_u64())
+        .unwrap_or(prompt_tokens + completion_tokens);
+
+    if total_tokens == 0 {
+        let p_chars: usize = messages.iter().map(|m| m.to_string().len()).sum();
+        let c_chars: usize = content.len()
+            + tool_calls.iter().map(|t| t.raw_arguments.len()).sum::<usize>();
+        prompt_tokens = (p_chars / 4) as u64;
+        completion_tokens = (c_chars / 4) as u64;
+        total_tokens = prompt_tokens + completion_tokens;
+    }
+
+    // Keep assistant message clean (strip reasoning_content to prevent context bloat).
+    let mut clean_msg = json!({
+        "role": "assistant",
+        "content": if content.is_empty() { Value::Null } else { Value::String(content.clone()) },
+    });
+    if let Some(tcs) = msg.get("tool_calls") {
+        if tcs.as_array().map(|a| !a.is_empty()).unwrap_or(false) {
+            clean_msg["tool_calls"] = tcs.clone();
+        }
+    }
+
+    Ok(LLMResponse {
+        content,
+        tool_calls,
+        prompt_tokens,
+        completion_tokens,
+        total_tokens,
+        raw_message: clean_msg,
+    })
+}
+
+pub fn bash_tool_schema() -> Value {
+    json!([{
+        "type": "function",
+        "function": {
+            "name": "bash",
+            "description": "Execute a bash command inside the isolated sandbox. Working directory persists between calls. Output is bounded; large outputs are spilled to a log file you can inspect with rg/sed/head/tail.",
+            "parameters": {
+                "type": "object",
+                "properties": {
+                    "command": {
+                        "type": "string",
+                        "description": "The bash command or script to execute."
+                    }
+                },
+                "required": ["command"]
+            }
+        }
+    }])
+}

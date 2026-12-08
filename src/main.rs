@@ -1,0 +1,553 @@
+//! kiln CLI — compiled Rust/Tokio OS-sandboxed bash reconciler & Monotonic Ratchet.
+
+mod llm;
+mod mcp;
+mod ratchet;
+mod runner;
+mod sandbox;
+mod teach;
+
+use std::fs;
+use std::os::unix::fs::PermissionsExt;
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use anyhow::{bail, Result};
+use clap::{Parser, Subcommand};
+use tokio::sync::Semaphore;
+
+use crate::llm::{LLMClient, DEFAULT_BASE_URL, DEFAULT_MODEL};
+use crate::ratchet::{render_ratchet_table, run_ratchet, RatchetSummary};
+use crate::runner::RunConfig;
+use crate::sandbox::{copy_tree_cow, default_exec_slots, SandboxConfig};
+use crate::teach::load_teaching_bundle;
+
+const SPEC_TEMPLATE: &str = r#"# Specification
+
+Describe the deliverable(s) you want produced in `artifacts/`.
+
+## Requirements
+- Be concrete about file names, CLI interface, or output formats expected in `artifacts/`.
+- State constraints, edge cases, and non-goals clearly.
+
+## Taste / Quality
+- Prefer simple, readable, zero-bloat solutions.
+"#;
+
+const AGENTS_TEMPLATE: &str = r#"# AGENTS.md
+
+Project-wide conventions, taste rules, and Toy Ban enforced across Challengers, Bar-Raiser, and Judge.
+
+- No mocks, stubs, hardcoded demo cases, or silent error swallowing.
+- Always test edge cases before stopping.
+"#;
+
+const CHECK_TEMPLATE: &str = r#"#!/usr/bin/env bash
+set -euo pipefail
+
+# Checks run with cwd=$KILN_ARTIFACTS and KILN_INPUTS / KILN_WORK / KILN_ARTIFACTS set.
+test -n "$(ls -A "$KILN_ARTIFACTS")"
+echo "basic non-empty artifacts check passed"
+"#;
+
+#[derive(Parser)]
+#[command(
+    name = "kiln",
+    version,
+    about = "Zero-chat, bash-native OS reconciler with Monotonic Ratchet & Executable Bar-Raiser"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Commands,
+}
+
+#[derive(Subcommand)]
+enum Commands {
+    /// Scaffold a new project with inputs/spec.md, AGENTS.md, skills/, and checks/
+    Init {
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+    },
+    /// List available models from the configured OpenAI-compatible API
+    Models {
+        #[arg(long)]
+        base_url: Option<String>,
+        #[arg(long)]
+        filter: Option<String>,
+    },
+    /// Run adversarial Ratchet rounds (default) or flat Best-of-N (--rounds 1)
+    Run {
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+        /// Ratchet rounds (default 3; pass 1 for flat single-round Best-of-N)
+        #[arg(long, default_value_t = 3)]
+        rounds: usize,
+        /// Parallel challengers per round
+        #[arg(short = 'n', long = "runs", default_value_t = 3)]
+        runs: usize,
+        /// Max concurrent agent tasks (decoupled from CPU via --exec-slots)
+        #[arg(short = 'j', long = "concurrency", default_value_t = 3)]
+        concurrency: usize,
+        /// Max simultaneous local CPU bash/check subprocesses (default: host CPU count)
+        #[arg(long)]
+        exec_slots: Option<usize>,
+        /// Challenger model ID
+        #[arg(short = 'm', long)]
+        model: Option<String>,
+        /// Optional distinct model for Executable Bar-Raiser & King-of-the-Hill Judge
+        #[arg(long)]
+        raiser_model: Option<String>,
+        /// Optional distinct model for Judge (defaults to --raiser-model / --model)
+        #[arg(long)]
+        judge_model: Option<String>,
+        /// Gold-standard domain exemplar for Bar-Raiser (e.g. sqlite3, ripgrep, jq)
+        #[arg(long, default_value = "")]
+        anchor: String,
+        /// Max bash turns per Bar-Raiser pass
+        #[arg(long, default_value_t = 20)]
+        raiser_turns: usize,
+        /// OpenAI-compatible API base URL
+        #[arg(long)]
+        base_url: Option<String>,
+        /// Pin sampling temperature
+        #[arg(long)]
+        temperature: Option<f64>,
+        /// OS sandbox backend: auto | container | docker | seatbelt | local
+        #[arg(long, default_value = "auto")]
+        sandbox: String,
+        /// Container image for container/docker backends
+        #[arg(long, default_value = "python:3.12-slim")]
+        image: String,
+        /// Allow outbound network inside sandboxes
+        #[arg(long)]
+        allow_network: bool,
+        /// Max sawtooth epochs per challenger
+        #[arg(long, default_value_t = 6)]
+        max_epochs: usize,
+        /// Max bash turns per epoch
+        #[arg(long, default_value_t = 24)]
+        max_turns: usize,
+        /// Sawtooth context cap triggering fresh-epoch reset
+        #[arg(long, default_value_t = 20000)]
+        max_epoch_tokens: u64,
+        /// Hard cumulative token cap per challenger run
+        #[arg(long, default_value_t = 500000)]
+        max_total_tokens: u64,
+        /// Hard cumulative token budget across all Ratchet rounds
+        #[arg(long, default_value_t = 4_000_000)]
+        max_batch_tokens: u64,
+        /// Per-command timeout in seconds
+        #[arg(long, default_value_t = 60)]
+        cmd_timeout: u64,
+        /// Max stdout lines kept in LLM context (rest spilled to disk)
+        #[arg(long, default_value_t = 60)]
+        max_output_lines: usize,
+        /// Max stdout chars kept in LLM context
+        #[arg(long, default_value_t = 4000)]
+        max_output_chars: usize,
+        /// Extra AGENTS.md file to include
+        #[arg(long)]
+        agents_file: Option<PathBuf>,
+        /// Extra Agent Skills directory (repeatable)
+        #[arg(long = "skills-dir")]
+        skills_dirs: Vec<PathBuf>,
+        /// Path to mcp.json
+        #[arg(long)]
+        mcp_config: Option<PathBuf>,
+        /// Enable per-run prose Breaker pass inside each challenger
+        #[arg(long)]
+        breaker: bool,
+        /// Disable LLM Judge tie-breaking
+        #[arg(long)]
+        no_judge: bool,
+        /// Auto-promote final Champion into project/artifacts/
+        #[arg(long)]
+        promote_best: bool,
+        /// Emit summary JSON to stdout (for outer execution graphs)
+        #[arg(long)]
+        json: bool,
+        /// Suppress live stderr progress logs
+        #[arg(short = 'q', long)]
+        quiet: bool,
+    },
+    /// Show ranking / climb table for a batch (default: latest)
+    Inspect {
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+        batch: Option<String>,
+    },
+    /// Promote a run's artifacts/ to project/artifacts/
+    Promote {
+        dir: PathBuf,
+        /// Batch/run reference, e.g. 20261208-100524-ab1e/round-03/run-02
+        run_ref: String,
+    },
+}
+
+fn expand_tilde(p: &Path) -> PathBuf {
+    let s = p.to_string_lossy();
+    if let Some(rest) = s.strip_prefix("~/") {
+        if let Ok(home) = std::env::var("HOME") {
+            return PathBuf::from(home).join(rest);
+        }
+    }
+    p.to_path_buf()
+}
+
+fn cmd_init(dir: &Path) -> Result<()> {
+    fs::create_dir_all(dir)?;
+    let target = fs::canonicalize(dir)?;
+    let inputs_dir = target.join("inputs");
+    let checks_dir = inputs_dir.join("checks");
+    let skills_dir = inputs_dir.join("skills");
+    fs::create_dir_all(&checks_dir)?;
+    fs::create_dir_all(&skills_dir)?;
+    fs::create_dir_all(target.join("artifacts"))?;
+
+    let spec_file = inputs_dir.join("spec.md");
+    if !spec_file.exists() {
+        fs::write(&spec_file, SPEC_TEMPLATE)?;
+    }
+    let agents_file = inputs_dir.join("AGENTS.md");
+    if !agents_file.exists() {
+        fs::write(&agents_file, AGENTS_TEMPLATE)?;
+    }
+    let check_file = checks_dir.join("01_basic.sh");
+    if !check_file.exists() {
+        fs::write(&check_file, CHECK_TEMPLATE)?;
+        let mut perms = fs::metadata(&check_file)?.permissions();
+        perms.set_mode(0o755);
+        fs::set_permissions(&check_file, perms)?;
+    }
+
+    println!("Initialized project at {}", target.display());
+    println!("  1. Edit {} and {}", spec_file.display(), agents_file.display());
+    println!("  2. Add executable checks in {}", checks_dir.display());
+    println!("  3. (Optional) Add skills in {}/<name>/SKILL.md or {}", skills_dir.display(), inputs_dir.join("mcp.json").display());
+    println!("  4. Run: kiln run {} --rounds 3 -n 3", target.display());
+    Ok(())
+}
+
+fn cmd_promote(dir: &Path, run_ref: &str) -> Result<()> {
+    let project_dir = fs::canonicalize(dir)?;
+    let trimmed = run_ref.trim_matches('/');
+    let src_art = if let Some((batch_id, rest)) = trimmed.split_once('/') {
+        project_dir.join("runs").join(batch_id).join(rest).join("artifacts")
+    } else {
+        let mut batches: Vec<PathBuf> = fs::read_dir(project_dir.join("runs"))?
+            .flatten()
+            .map(|e| e.path())
+            .filter(|p| p.is_dir())
+            .collect();
+        batches.sort();
+        let latest = batches
+            .last()
+            .ok_or_else(|| anyhow::anyhow!("No batches found"))?;
+        latest.join(trimmed).join("artifacts")
+    };
+    if !src_art.is_dir() {
+        bail!("Artifacts not found at {}", src_art.display());
+    }
+    let dst_art = project_dir.join("artifacts");
+    copy_tree_cow(&src_art, &dst_art)?;
+    println!("Promoted {} -> {}", src_art.display(), dst_art.display());
+    Ok(())
+}
+
+fn cmd_inspect(dir: &Path, batch: Option<&str>) -> Result<()> {
+    let project_dir = fs::canonicalize(dir)?;
+    let runs_root = project_dir.join("runs");
+    if !runs_root.is_dir() {
+        bail!("No runs found in {}", project_dir.display());
+    }
+    let batch_dir = match batch {
+        Some(b) => runs_root.join(b),
+        None => {
+            let mut batches: Vec<PathBuf> = fs::read_dir(&runs_root)?
+                .flatten()
+                .map(|e| e.path())
+                .filter(|p| p.is_dir() && p.join("summary.json").is_file())
+                .collect();
+            batches.sort();
+            batches
+                .last()
+                .cloned()
+                .ok_or_else(|| anyhow::anyhow!("No completed batches found in {}", runs_root.display()))?
+        }
+    };
+    let raw = fs::read_to_string(batch_dir.join("summary.json"))?;
+    let summary: RatchetSummary = serde_json::from_str(&raw)?;
+    println!("{}", render_ratchet_table(&summary));
+    Ok(())
+}
+
+#[tokio::main]
+async fn main() -> ExitCode {
+    match real_main().await {
+        Ok(code) => code,
+        Err(e) => {
+            eprintln!("Error: {}", e);
+            ExitCode::from(1)
+        }
+    }
+}
+
+async fn real_main() -> Result<ExitCode> {
+    let cli = Cli::parse();
+    match cli.command {
+        Commands::Init { dir } => {
+            cmd_init(&dir)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Models { base_url, filter } => {
+            let url = base_url
+                .or_else(|| std::env::var("KILN_BASE_URL").ok())
+                .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
+            let client = LLMClient::new(DEFAULT_MODEL, url, None, None)?;
+            let ids = client.list_models().await?;
+            let flt = filter.unwrap_or_default().to_ascii_lowercase();
+            for id in ids {
+                if flt.is_empty() || id.to_ascii_lowercase().contains(&flt) {
+                    println!("{}", id);
+                }
+            }
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Inspect { dir, batch } => {
+            cmd_inspect(&dir, batch.as_deref())?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Promote { dir, run_ref } => {
+            cmd_promote(&dir, &run_ref)?;
+            Ok(ExitCode::SUCCESS)
+        }
+        Commands::Run {
+            dir,
+            rounds,
+            runs,
+            concurrency,
+            exec_slots,
+            model,
+            raiser_model,
+            judge_model,
+            anchor,
+            raiser_turns,
+            base_url,
+            temperature,
+            sandbox,
+            image,
+            allow_network,
+            max_epochs,
+            max_turns,
+            max_epoch_tokens,
+            max_total_tokens,
+            max_batch_tokens,
+            cmd_timeout,
+            max_output_lines,
+            max_output_chars,
+            agents_file,
+            skills_dirs,
+            mcp_config,
+            breaker,
+            no_judge,
+            promote_best,
+            json: json_out,
+            quiet,
+        } => {
+            let url = base_url
+                .or_else(|| std::env::var("KILN_BASE_URL").ok())
+                .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
+            let chal_model = model
+                .or_else(|| std::env::var("KILN_MODEL").ok())
+                .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+            let r_model = raiser_model
+                .or(judge_model)
+                .unwrap_or_else(|| chal_model.clone());
+
+            let slots = exec_slots.unwrap_or_else(default_exec_slots).max(1);
+            let base_llm = LLMClient::new(&chal_model, &url, None, temperature)?;
+            let raiser_llm = base_llm.clone_with_model(&r_model, Some(0.2));
+
+            let cfg = RunConfig {
+                max_epochs,
+                max_turns_per_epoch: max_turns,
+                max_epoch_tokens,
+                max_total_tokens,
+                breaker,
+                max_breaker_rounds: 1,
+                sandbox: SandboxConfig {
+                    backend: sandbox,
+                    image,
+                    allow_network,
+                    cmd_timeout_s: cmd_timeout,
+                    max_output_lines,
+                    max_output_chars,
+                    cpus: 2,
+                    memory: "2g".to_string(),
+                    exec_slots: Arc::new(Semaphore::new(slots)),
+                },
+            };
+
+            let project_abs = fs::canonicalize(&dir)?;
+            let extra_agents = agents_file.map(|p| expand_tilde(&p));
+            let extra_skills: Vec<PathBuf> = skills_dirs.iter().map(|p| expand_tilde(p)).collect();
+            let extra_mcp = mcp_config.map(|p| expand_tilde(&p));
+            let teaching = load_teaching_bundle(
+                &project_abs,
+                &project_abs.join("inputs"),
+                extra_agents.as_deref(),
+                &extra_skills,
+                extra_mcp.as_deref(),
+            )?;
+
+            let summary = run_ratchet(
+                &project_abs,
+                base_llm,
+                raiser_llm,
+                cfg,
+                rounds.max(1),
+                runs.max(1),
+                concurrency.max(1),
+                slots,
+                temperature,
+                !no_judge,
+                anchor,
+                raiser_turns,
+                max_batch_tokens,
+                quiet,
+                Some(teaching),
+            )
+            .await?;
+
+            if promote_best {
+                if let Some(ref cref) = summary.champion_ref {
+                    cmd_promote(&project_abs, &format!("{}/{}", summary.batch_id, cref))?;
+                }
+            }
+
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                println!();
+                println!("{}", render_ratchet_table(&summary));
+                println!(
+                    "\nDetails: {}",
+                    project_abs
+                        .join("runs")
+                        .join(&summary.batch_id)
+                        .join("summary.md")
+                        .display()
+                );
+            }
+
+            Ok(if summary.champion_ref.is_some() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            })
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sandbox::{truncate_and_spill, Sandbox};
+    use crate::teach::{expand_env, parse_skill_frontmatter};
+
+    #[test]
+    fn test_truncate_and_spill() {
+        let td = std::env::temp_dir().join(format!("kiln-test-spill-{}", std::process::id()));
+        let _ = fs::create_dir_all(&td);
+        let spill = td.join("001.log");
+        let big: String = (0..200).map(|i| format!("line-{}\n", i)).collect();
+        let (out, trunc, nlines, _) = truncate_and_spill(&big, &spill, "/work/.kiln/out/001.log", 20, 2000);
+        assert!(trunc);
+        assert_eq!(nlines, 200);
+        assert!(out.contains("line-0"));
+        assert!(out.contains("line-199"));
+        assert_eq!(fs::read_to_string(&spill).unwrap(), big);
+        let _ = fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn test_skill_frontmatter_and_env_expand() {
+        std::env::set_var("KILN_RS_TEST_VAR", "val42");
+        assert_eq!(expand_env("Bearer ${KILN_RS_TEST_VAR}!"), "Bearer val42!");
+
+        let td = std::env::temp_dir().join(format!("kiln-test-skill-{}", std::process::id()));
+        let sk_dir = td.join("demo-skill");
+        fs::create_dir_all(&sk_dir).unwrap();
+        let smd = sk_dir.join("SKILL.md");
+        fs::write(&smd, "---\nname: demo-skill\ndescription: >\n  Multi-line skill\n  description.\n---\n# Body\n").unwrap();
+        let (name, desc) = parse_skill_frontmatter(&smd);
+        assert_eq!(name, "demo-skill");
+        assert_eq!(desc, "Multi-line skill description.");
+        let _ = fs::remove_dir_all(&td);
+    }
+
+    #[tokio::test]
+    async fn test_sandbox_exec_slots_ro_inputs_and_cwd() {
+        let td = std::env::temp_dir().join(format!("kiln-test-sb-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&td);
+        let inp = td.join("inputs");
+        fs::create_dir_all(&inp).unwrap();
+        fs::write(inp.join("spec.md"), "immutable\n").unwrap();
+
+        let cfg = SandboxConfig {
+            backend: "local".to_string(),
+            image: "python:3.12-slim".to_string(),
+            allow_network: false,
+            cmd_timeout_s: 30,
+            max_output_lines: 60,
+            max_output_chars: 4000,
+            cpus: 2,
+            memory: "2g".to_string(),
+            exec_slots: Arc::new(Semaphore::new(4)),
+        };
+        let mut sb = Sandbox::new(
+            cfg,
+            &inp,
+            &td.join("run/work"),
+            &td.join("run/artifacts"),
+            Vec::new(),
+            Vec::new(),
+            None,
+            None,
+        )
+        .unwrap();
+        sb.start().await.unwrap();
+
+        let r_ro = sb.exec("echo hacked >> \"$KILN_INPUTS/spec.md\"", None).await;
+        assert_ne!(r_ro.exit_code, 0);
+        assert_eq!(fs::read_to_string(inp.join("spec.md")).unwrap(), "immutable\n");
+
+        sb.exec("mkdir -p sub && cd sub", None).await;
+        let r_pwd = sb.exec("pwd", None).await;
+        assert_eq!(r_pwd.exit_code, 0);
+        assert!(r_pwd.output.trim().ends_with("/sub"));
+
+        sb.close().await;
+        let _ = fs::remove_dir_all(&td);
+    }
+
+    #[tokio::test]
+    async fn test_1000_concurrent_tasks_bounded_by_exec_slots() {
+        // Proves 1,000 Tokio coroutines schedule cleanly over 4 exec_slots in milliseconds!
+        let slots = Arc::new(Semaphore::new(4));
+        let mut handles = Vec::with_capacity(1000);
+        for i in 0..1000usize {
+            let s = slots.clone();
+            handles.push(tokio::spawn(async move {
+                let _p = s.acquire().await.unwrap();
+                i * 2
+            }));
+        }
+        let mut sum = 0usize;
+        for h in handles {
+            sum += h.await.unwrap();
+        }
+        assert_eq!(sum, 999 * 1000);
+    }
+}

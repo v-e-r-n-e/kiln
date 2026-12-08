@@ -1,0 +1,25 @@
+[package]
+name = "kiln"
+version = "0.2.0"
+edition = "2021"
+description = "Zero-chat, bash-native OS reconciler with Monotonic Ratchet & Executable Bar-Raiser"
+
+[[bin]]
+name = "kiln"
+path = "src/main.rs"
+
+[dependencies]
+anyhow = "1"
+chrono = "0.4"
+clap = { version = "4", features = ["derive"] }
+libc = "0.2"
+reqwest = { version = "0.12", default-features = false, features = ["json", "rustls-tls", "http2"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tokio = { version = "1", features = ["rt-multi-thread", "macros", "process", "net", "io-util", "sync", "time", "fs"] }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+strip = true

@@ -1,6 +1,7 @@
-__pycache__/
-*.py[cod]
+target/
 .DS_Store
 runs/
 examples/*/runs/
 examples/*/artifacts/
+__pycache__/
+*.py[cod]
