@@ -139,6 +139,9 @@ enum Commands {
         /// Hard cumulative token budget across all Ratchet rounds
         #[arg(long, default_value_t = 4_000_000)]
         max_batch_tokens: u64,
+        /// Optional per-run wall-clock limit in seconds (triggers 70% deadline nudge + graceful verify)
+        #[arg(long, default_value_t = 0)]
+        max_wall_s: u64,
         /// Per-command timeout in seconds
         #[arg(long, default_value_t = 60)]
         cmd_timeout: u64,
@@ -228,6 +231,9 @@ enum Commands {
         /// Hard token budget across the entire evolutionary run
         #[arg(long, default_value_t = 15_000_000)]
         max_batch_tokens: u64,
+        /// Optional per-ant wall-clock limit in seconds
+        #[arg(long, default_value_t = 0)]
+        max_wall_s: u64,
         /// Per-command timeout in seconds
         #[arg(long, default_value_t = 60)]
         cmd_timeout: u64,
@@ -302,7 +308,7 @@ fn cmd_init(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn cmd_promote(dir: &Path, run_ref: &str) -> Result<()> {
+fn cmd_promote(dir: &Path, run_ref: &str, to_stderr: bool) -> Result<()> {
     let project_dir = fs::canonicalize(dir)?;
     let trimmed = run_ref.trim_matches('/');
     let mut src_art = if let Some((batch_id, rest)) = trimmed.split_once('/') {
@@ -336,7 +342,11 @@ fn cmd_promote(dir: &Path, run_ref: &str) -> Result<()> {
     let _ = &mut src_art;
     let dst_art = project_dir.join("artifacts");
     copy_tree_cow(&src_art, &dst_art)?;
-    println!("Promoted {} -> {}", src_art.display(), dst_art.display());
+    if to_stderr {
+        eprintln!("Promoted {} -> {}", src_art.display(), dst_art.display());
+    } else {
+        println!("Promoted {} -> {}", src_art.display(), dst_art.display());
+    }
     Ok(())
 }
 
@@ -408,7 +418,7 @@ async fn real_main() -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Commands::Promote { dir, run_ref } => {
-            cmd_promote(&dir, &run_ref)?;
+            cmd_promote(&dir, &run_ref, false)?;
             Ok(ExitCode::SUCCESS)
         }
         Commands::Evolve {
@@ -426,6 +436,7 @@ async fn real_main() -> Result<ExitCode> {
             sandbox,
             max_epoch_tokens,
             max_batch_tokens,
+            max_wall_s,
             cmd_timeout,
             max_output_lines,
             max_output_chars,
@@ -452,6 +463,7 @@ async fn real_main() -> Result<ExitCode> {
                 max_turns_per_epoch: 20,
                 max_epoch_tokens,
                 max_total_tokens: 800_000,
+                max_wall_s: if max_wall_s > 0 { Some(max_wall_s) } else { None },
                 breaker: false,
                 max_breaker_rounds: 0,
                 sandbox: SandboxConfig {
@@ -500,7 +512,7 @@ async fn real_main() -> Result<ExitCode> {
 
             if promote_best {
                 if let Some(ref best_ant) = summary.best_ant_id {
-                    cmd_promote(&project_abs, &format!("{}/{}", summary.batch_id, best_ant))?;
+                    cmd_promote(&project_abs, &format!("{}/{}", summary.batch_id, best_ant), json_out)?;
                 }
             }
 
@@ -546,6 +558,7 @@ async fn real_main() -> Result<ExitCode> {
             max_epoch_tokens,
             max_total_tokens,
             max_batch_tokens,
+            max_wall_s,
             cmd_timeout,
             max_output_lines,
             max_output_chars,
@@ -577,6 +590,7 @@ async fn real_main() -> Result<ExitCode> {
                 max_turns_per_epoch: max_turns,
                 max_epoch_tokens,
                 max_total_tokens,
+                max_wall_s: if max_wall_s > 0 { Some(max_wall_s) } else { None },
                 breaker,
                 max_breaker_rounds: 1,
                 sandbox: SandboxConfig {
@@ -625,7 +639,7 @@ async fn real_main() -> Result<ExitCode> {
 
             if promote_best {
                 if let Some(ref cref) = summary.champion_ref {
-                    cmd_promote(&project_abs, &format!("{}/{}", summary.batch_id, cref))?;
+                    cmd_promote(&project_abs, &format!("{}/{}", summary.batch_id, cref), json_out)?;
                 }
             }
 

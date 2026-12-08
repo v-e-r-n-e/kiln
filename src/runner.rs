@@ -32,6 +32,7 @@ pub struct RunConfig {
     pub max_turns_per_epoch: usize,
     pub max_epoch_tokens: u64,
     pub max_total_tokens: u64,
+    pub max_wall_s: Option<u64>,
     pub breaker: bool,
     pub max_breaker_rounds: usize,
     pub sandbox: SandboxConfig,
@@ -633,8 +634,16 @@ pub async fn run_single_with_ref(
         let sys_prompt = build_system_prompt(&sb);
 
         for epoch in 1..=config.max_epochs {
-            if summary.total_tokens >= config.max_total_tokens {
-                emit(&format!("hit max_total_tokens ({})", config.max_total_tokens));
+            let wall_expired = config
+                .max_wall_s
+                .map(|lim| start.elapsed().as_secs() >= lim)
+                .unwrap_or(false);
+            if summary.total_tokens >= config.max_total_tokens || wall_expired {
+                if wall_expired {
+                    emit(&format!("hit max_wall_s ({}s)", config.max_wall_s.unwrap_or(0)));
+                } else {
+                    emit(&format!("hit max_total_tokens ({})", config.max_total_tokens));
+                }
                 break;
             }
             summary.epochs = epoch;
@@ -667,7 +676,10 @@ pub async fn run_single_with_ref(
             trace_buf.push(json!({"type": "epoch_start", "epoch": epoch, "seed_chars": seed.len()}).to_string());
 
             for turn in 1..=config.max_turns_per_epoch {
-                if summary.total_tokens >= config.max_total_tokens {
+                let wall_now = start.elapsed().as_secs();
+                if summary.total_tokens >= config.max_total_tokens
+                    || config.max_wall_s.map(|lim| wall_now >= lim).unwrap_or(false)
+                {
                     break;
                 }
                 let resp = llm.chat(&messages, Some(&tools), None).await?;
@@ -756,6 +768,18 @@ pub async fn run_single_with_ref(
                         );
                     }
 
+                    if let Some(wall_lim) = config.max_wall_s {
+                        let elapsed = start.elapsed().as_secs();
+                        let warn_at = (wall_lim * 7) / 10;
+                        if elapsed >= warn_at {
+                            let rem = wall_lim.saturating_sub(elapsed);
+                            tool_out.push_str(&format!(
+                                "\n[kiln: DEADLINE WARNING — {}s remaining! IMMEDIATELY write your best working deliverable to {} now, verify checks pass, and stop calling tools.]",
+                                rem, sb.artifacts_path
+                            ));
+                        }
+                    }
+
                     messages.push(json!({
                         "role": "tool",
                         "tool_call_id": tc.id,
@@ -825,7 +849,11 @@ pub async fn run_single_with_ref(
                 }
             }
 
-            let hit_budget = summary.total_tokens >= config.max_total_tokens;
+            let wall_hit = config
+                .max_wall_s
+                .map(|lim| start.elapsed().as_secs() >= lim)
+                .unwrap_or(false);
+            let hit_budget = summary.total_tokens >= config.max_total_tokens || wall_hit;
             if agent_declared_done || hit_budget || epoch == config.max_epochs {
                 let art_files = list_tree(&artifacts_dir, 60);
                 let mut check_results = Vec::new();
