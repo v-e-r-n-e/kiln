@@ -24,6 +24,26 @@ pub struct CheckResult {
     pub passed: bool,
     pub output: String,
     pub duration_s: f64,
+    #[serde(default)]
+    pub score: Option<f64>,
+}
+
+/// Parse an optional quantitative score printed by a passing check script:
+/// e.g. `KILN_SCORE: 14.372` (last finite occurrence wins, higher is better).
+pub fn parse_kiln_score(output: &str) -> Option<f64> {
+    let mut best: Option<f64> = None;
+    for line in output.lines() {
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("KILN_SCORE:") {
+            let tok = rest.split_whitespace().next().unwrap_or("");
+            if let Ok(v) = tok.parse::<f64>() {
+                if v.is_finite() {
+                    best = Some(v);
+                }
+            }
+        }
+    }
+    best
 }
 
 #[derive(Debug, Clone)]
@@ -53,6 +73,8 @@ pub struct RunSummary {
     pub checks_passed: usize,
     pub checks_total: usize,
     pub all_checks_passed: bool,
+    #[serde(default)]
+    pub score: Option<f64>,
     pub breaker_passed: Option<bool>,
     pub breaker_notes: String,
     pub artifact_files: Vec<String>,
@@ -584,6 +606,7 @@ pub async fn run_single_with_ref(
         checks_passed: 0,
         checks_total: 0,
         all_checks_passed: false,
+        score: None,
         breaker_passed: None,
         breaker_notes: String::new(),
         artifact_files: Vec::new(),
@@ -859,6 +882,7 @@ pub async fn run_single_with_ref(
                 let mut check_results = Vec::new();
                 for script in &check_scripts {
                     let (rc, out, dur) = sb.run_check_script(script, 120).await;
+                    let score = if rc == 0 { parse_kiln_score(&out) } else { None };
                     let clipped = if out.len() > 3000 {
                         out.chars().skip(out.chars().count().saturating_sub(3000)).collect()
                     } else {
@@ -874,6 +898,7 @@ pub async fn run_single_with_ref(
                         passed: rc == 0,
                         output: clipped,
                         duration_s: dur,
+                        score,
                     });
                 }
 
@@ -882,6 +907,11 @@ pub async fn run_single_with_ref(
                 let artifacts_nonempty = !art_files.is_empty();
                 let checks_ok = check_results.iter().all(|c| c.passed) && artifacts_nonempty;
                 summary.all_checks_passed = checks_ok;
+                summary.score = if checks_ok {
+                    check_results.iter().filter_map(|c| c.score).last()
+                } else {
+                    None
+                };
                 summary.artifact_files = art_files;
                 summary.checks = check_results;
 

@@ -2,6 +2,9 @@ target/
 .DS_Store
 runs/
 bench/runs/
+bench/vendor/
+bench/.venv/
+bench/_algotune_eval_tmp.py
 examples/*/runs/
 examples/*/artifacts/
 __pycache__/

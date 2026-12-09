@@ -632,6 +632,7 @@ async fn real_main() -> Result<ExitCode> {
                 anchor,
                 raiser_turns,
                 max_batch_tokens,
+                promote_best,
                 quiet,
                 Some(teaching),
             )
@@ -793,5 +794,17 @@ mod tests {
             sum += h.await.unwrap();
         }
         assert_eq!(sum, 999 * 1000);
+    }
+
+    #[test]
+    fn test_parse_kiln_score() {
+        use crate::runner::parse_kiln_score;
+        assert_eq!(parse_kiln_score("PASS\nKILN_SCORE: 14.372\n"), Some(14.372));
+        assert_eq!(
+            parse_kiln_score("KILN_SCORE: 1.5\nKILN_SCORE: 9.25 extra text\n"),
+            Some(9.25)
+        );
+        assert_eq!(parse_kiln_score("KILN_SCORE: NaN\n"), None);
+        assert_eq!(parse_kiln_score("all good"), None);
     }
 }

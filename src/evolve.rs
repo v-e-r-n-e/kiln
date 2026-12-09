@@ -53,6 +53,8 @@ pub struct ArchiveEntry {
     pub generation: usize,
     pub checks_passed: usize,
     pub checks_total: usize,
+    #[serde(default)]
+    pub score: Option<f64>,
     pub check_time_s: f64,
     pub artifact_bytes: u64,
     pub artifacts_dir: String,
@@ -71,6 +73,8 @@ pub struct GenealogyEvent {
     pub status: String,
     pub checks_passed: usize,
     pub checks_total: usize,
+    #[serde(default)]
+    pub score: Option<f64>,
     pub artifact_bytes: u64,
     pub accepted: bool,
     pub tokens: u64,
@@ -93,6 +97,8 @@ pub struct EvolveSummary {
     pub total_tokens: u64,
     pub best_niche: Option<String>,
     pub best_ant_id: Option<String>,
+    #[serde(default)]
+    pub best_score: Option<f64>,
     pub best_artifacts_dir: Option<String>,
     pub active_ratchet_checks: Vec<String>,
     pub archive: Vec<ArchiveEntry>,
@@ -140,14 +146,29 @@ fn size_bucket(bytes: u64) -> &'static str {
     }
 }
 
-fn fitness_key(checks_passed: usize, check_time_s: f64, generation: usize) -> (usize, i64, usize) {
-    (checks_passed, -((check_time_s * 1000.0) as i64), generation)
+fn fitness_key(
+    checks_passed: usize,
+    score: Option<f64>,
+    check_time_s: f64,
+    generation: usize,
+) -> (usize, u8, i64, i64, usize) {
+    let (has_score, score_scaled) = match score {
+        Some(s) if s.is_finite() => (1u8, (s * 1_000_000.0).round() as i64),
+        _ => (0u8, i64::MIN),
+    };
+    (
+        checks_passed,
+        has_score,
+        score_scaled,
+        -((check_time_s * 1000.0) as i64),
+        generation,
+    )
 }
 
 fn best_resident(archive: &BTreeMap<String, ArchiveEntry>) -> Option<ArchiveEntry> {
     archive
         .values()
-        .max_by_key(|e| fitness_key(e.checks_passed, e.check_time_s, e.generation))
+        .max_by_key(|e| fitness_key(e.checks_passed, e.score, e.check_time_s, e.generation))
         .cloned()
 }
 
@@ -166,10 +187,10 @@ pub fn render_evolve_table(summary: &EvolveSummary) -> String {
             summary.total_tokens
         ),
         format!(
-            "{:<22} {:<10} {:<4} {:<8} {:<8} {}",
-            "NICHE", "ANT", "GEN", "CHECKS", "SIZE", "LINEAGE PARENTS"
+            "{:<22} {:<10} {:<4} {:<8} {:<10} {:<8} {}",
+            "NICHE", "ANT", "GEN", "CHECKS", "SCORE", "SIZE", "LINEAGE PARENTS"
         ),
-        "-".repeat(86),
+        "-".repeat(96),
     ];
     for e in &summary.archive {
         let parents = match (&e.parent_a, &e.parent_b) {
@@ -177,12 +198,17 @@ pub fn render_evolve_table(summary: &EvolveSummary) -> String {
             (Some(a), None) => a.clone(),
             _ => "seed".to_string(),
         };
+        let score_s = e
+            .score
+            .map(|s| format!("{:.3}", s))
+            .unwrap_or_else(|| "-".to_string());
         rows.push(format!(
-            "{:<22} {:<10} {:<4} {:<8} {:<8} {}",
+            "{:<22} {:<10} {:<4} {:<8} {:<10} {:<8} {}",
             e.niche,
             e.ant_id,
             e.generation,
             format!("{}/{}", e.checks_passed, e.checks_total),
+            score_s,
             format!("{:.1}KB", e.artifact_bytes as f64 / 1024.0),
             parents
         ));
@@ -373,6 +399,7 @@ pub async fn run_evolve(
                     generation: 0,
                     checks_passed: hard_check_names.len(),
                     checks_total: hard_check_names.len(),
+                    score: None,
                     check_time_s: 0.0,
                     artifact_bytes: bytes,
                     artifacts_dir: dst.display().to_string(),
@@ -460,8 +487,12 @@ pub async fn run_evolve(
                         };
                         ("crossover", lname, lguide, Some(pa), Some(pb), checks, crit, false)
                     } else {
-                        // 67% targeted mutation from an archive resident
-                        let pa = residents[(idx * 5) % residents.len()].clone();
+                        // 67% targeted mutation: alternate between top-scoring resident (exploit) and diverse niche (explore)
+                        let pa = if idx % 2 == 0 {
+                            best_resident(&g.archive).unwrap_or_else(|| residents[(idx * 5) % residents.len()].clone())
+                        } else {
+                            residents[(idx * 5) % residents.len()].clone()
+                        };
                         ("mutate", lname, lguide, Some(pa), None, checks, crit, false)
                     }
                 }
@@ -483,22 +514,35 @@ pub async fn run_evolve(
                     let pa = parent_a.as_ref().unwrap();
                     let pb = parent_b.as_ref().unwrap();
                     let pb_skel = build_symbol_skeleton(Path::new(&pb.artifacts_dir), 1200);
+                    let score_hint = match (pa.score, pb.score) {
+                        (Some(sa), Some(sb)) => format!(
+                            "\nObjective KILN_SCORE (higher is better): Parent A={:.4}, Parent B={:.4}. Beat BOTH!",
+                            sa, sb
+                        ),
+                        (Some(sa), None) => format!("\nObjective KILN_SCORE (higher is better): Parent A={:.4}. Beat it!", sa),
+                        (None, Some(sb)) => format!("\nObjective KILN_SCORE (higher is better): Parent B={:.4}. Beat it!", sb),
+                        _ => String::new(),
+                    };
                     format!(
                         "Micro-ant {} (CROSSOVER, target lineage={}): {}\n\
                          Parent A ({}, niche={}) is pre-loaded in $KILN_ARTIFACTS.\n\
-                         Parent B ({}, niche={}) is mounted READ-ONLY at $KILN_CHAMPION.\n\
+                         Parent B ({}, niche={}) is mounted READ-ONLY at $KILN_CHAMPION.{}\n\
                          Parent B symbol map:\n{}\n\n\
                          Make ONE focused, high-leverage crossover grafting Parent B's strongest traits into $KILN_ARTIFACTS, verify all checks pass, then stop.\n{}",
-                        ant_id, lineage_name, lineage_guide, pa.ant_id, pa.niche, pb.ant_id, pb.niche, pb_skel, critique
+                        ant_id, lineage_name, lineage_guide, pa.ant_id, pa.niche, pb.ant_id, pb.niche, score_hint, pb_skel, critique
                     )
                 }
                 _ => {
                     let pa = parent_a.as_ref().unwrap();
+                    let score_hint = pa
+                        .score
+                        .map(|s| format!("\nCurrent Parent KILN_SCORE={:.4} (higher is better) — measurably beat this score while passing all checks!", s))
+                        .unwrap_or_default();
                     format!(
                         "Micro-ant {} (MUTATION, target lineage={}): {}\n\
-                         Parent ({}, niche={}, gen={}) is pre-loaded in $KILN_ARTIFACTS.\n\
+                         Parent ({}, niche={}, gen={}) is pre-loaded in $KILN_ARTIFACTS.{}\n\
                          Make ONE focused, meaningful upgrade aligned with '{}' (and fix any failing ratchet checks), verify checks pass, then stop.\n{}",
-                        ant_id, lineage_name, lineage_guide, pa.ant_id, pa.niche, pa.generation, lineage_name, critique
+                        ant_id, lineage_name, lineage_guide, pa.ant_id, pa.niche, pa.generation, score_hint, lineage_name, critique
                     )
                 }
             };
@@ -553,8 +597,8 @@ pub async fn run_evolve(
                     let beats = match g.archive.get(&niche) {
                         None => true,
                         Some(inc) => {
-                            let new_k = fitness_key(summary.checks_passed, check_time_s, gen);
-                            let old_k = fitness_key(inc.checks_passed, inc.check_time_s, inc.generation);
+                            let new_k = fitness_key(summary.checks_passed, summary.score, check_time_s, gen);
+                            let old_k = fitness_key(inc.checks_passed, inc.score, inc.check_time_s, inc.generation);
                             new_k > old_k
                         }
                     };
@@ -573,6 +617,7 @@ pub async fn run_evolve(
                                     generation: gen,
                                     checks_passed: summary.checks_passed,
                                     checks_total: summary.checks_total,
+                                    score: summary.score,
                                     check_time_s: (check_time_s * 1000.0).round() / 1000.0,
                                     artifact_bytes: bytes,
                                     artifacts_dir: dst.display().to_string(),
@@ -581,13 +626,18 @@ pub async fn run_evolve(
                                 },
                             );
                             if !quiet {
+                                let sc = summary
+                                    .score
+                                    .map(|s| format!(", score={:.3}", s))
+                                    .unwrap_or_default();
                                 eprintln!(
-                                    "[evolve] ACCEPTED {} ({}) -> niche={} ({}/{} checks, {:.1}KB, archive={})",
+                                    "[evolve] ACCEPTED {} ({}) -> niche={} ({}/{} checks{}, {:.1}KB, archive={})",
                                     ant_id,
                                     kind,
                                     niche,
                                     summary.checks_passed,
                                     summary.checks_total,
+                                    sc,
                                     bytes as f64 / 1024.0,
                                     g.archive.len()
                                 );
@@ -623,6 +673,7 @@ pub async fn run_evolve(
                     status: summary.status.clone(),
                     checks_passed: summary.checks_passed,
                     checks_total: summary.checks_total,
+                    score: summary.score,
                     artifact_bytes: bytes,
                     accepted,
                     tokens: summary.total_tokens,
@@ -691,14 +742,16 @@ pub async fn run_evolve(
     let mut st = state.lock().await;
     let mut archive_vec: Vec<ArchiveEntry> = st.archive.values().cloned().collect();
     archive_vec.sort_by(|a, b| {
-        fitness_key(b.checks_passed, b.check_time_s, b.generation)
-            .cmp(&fitness_key(a.checks_passed, a.check_time_s, a.generation))
+        fitness_key(b.checks_passed, b.score, b.check_time_s, b.generation)
+            .cmp(&fitness_key(a.checks_passed, a.score, a.check_time_s, a.generation))
     });
 
     // Final King-of-the-Hill Judge across the top surviving archive niches
+    // (Skipped automatically when an objective quantitative KILN_SCORE is present!)
     let mut final_judge = None;
     let mut best_entry = archive_vec.first().cloned();
-    if archive_vec.len() >= 2 {
+    let has_objective_score = best_entry.as_ref().and_then(|e| e.score).is_some();
+    if archive_vec.len() >= 2 && !has_objective_score {
         let top_k: Vec<RunSummary> = archive_vec
             .iter()
             .take(6)
@@ -716,6 +769,7 @@ pub async fn run_evolve(
                 checks_passed: e.checks_passed,
                 checks_total: e.checks_total,
                 all_checks_passed: e.checks_passed == e.checks_total,
+                score: e.score,
                 breaker_passed: None,
                 breaker_notes: String::new(),
                 artifact_files: Vec::new(),
@@ -772,6 +826,7 @@ pub async fn run_evolve(
         total_tokens: st.total_tokens,
         best_niche: best_entry.as_ref().map(|e| e.niche.clone()),
         best_ant_id: best_entry.as_ref().map(|e| e.ant_id.clone()),
+        best_score: best_entry.as_ref().and_then(|e| e.score),
         best_artifacts_dir: best_entry.as_ref().map(|e| e.artifacts_dir.clone()),
         active_ratchet_checks: st
             .ratchet_checks

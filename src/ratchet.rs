@@ -114,13 +114,17 @@ fn tier_for_raiser(after_round: usize) -> (&'static str, &'static str) {
     AMBITION_TIERS[idx]
 }
 
-fn deterministic_rank_key(r: &RunSummary) -> (u8, u8, i64, i8, i64, i64) {
+fn deterministic_rank_key(r: &RunSummary) -> (u8, u8, i64, u8, i64, i8, i64, i64) {
     let ratio_milli = if r.checks_total > 0 {
         ((r.checks_passed as f64 / r.checks_total as f64) * 1000.0) as i64
     } else if r.all_checks_passed {
         1000
     } else {
         0
+    };
+    let (has_score, score_scaled) = match r.score {
+        Some(s) if s.is_finite() => (1u8, (s * 1_000_000.0).round() as i64),
+        _ => (0u8, i64::MIN),
     };
     let br = match r.breaker_passed {
         Some(true) => 1,
@@ -131,6 +135,8 @@ fn deterministic_rank_key(r: &RunSummary) -> (u8, u8, i64, i8, i64, i64) {
         if r.status == "passed" { 1 } else { 0 },
         if r.all_checks_passed { 1 } else { 0 },
         ratio_milli,
+        has_score,
+        score_scaled,
         br,
         -(r.total_tokens as i64),
         -((r.duration_s * 100.0) as i64),
@@ -357,7 +363,9 @@ pub(crate) async fn run_bar_raiser(
              1. Write 1 to 3 self-contained executable scripts into {}/new_checks/ named `r{:02}_<short_slug>.sh`.\n\
              2. Every script MUST start with `#!/usr/bin/env bash` and `set -euo pipefail`, read the artifact ONLY from `$KILN_ARTIFACTS`, \
                 use `TMP=\"$(mktemp -d)\"; trap 'rm -rf \"$TMP\"' EXIT` (never mutating `$KILN_ARTIFACTS`), need NO network, and finish in <20s.\n\
-             3. Stay 100% faithful to spec.md (do not contradict spec.md or existing checks) while enforcing ruthless real-world quality.\n\
+             3. Stay 100% faithful to spec.md (do not contradict spec.md or existing checks) while enforcing ruthless real-world quality. \
+                Verify every test input you generate obeys spec.md constraints (never crash your own check harness). \
+                OS portability note: on macOS (`darwin`), `resource.getrusage().ru_maxrss` is BYTES whereas on Linux it is KiB — divide by 1024*1024 on darwin, 1024 on linux.\n\
              4. Verify every script EXITS NON-ZERO right now with:\n\
                 `KILN_ARTIFACTS=\"{}\" bash {}/new_checks/r{:02}_*.sh`\n\
                 Delete any script that exits 0 on the Champion.\n\
@@ -518,6 +526,18 @@ pub(crate) async fn run_bar_raiser(
             if rc == 124 {
                 res.rejected_checks
                     .push(format!("{} (timed out on champion)", cname));
+                continue;
+            }
+            // Reject checks whose own harness crashed (e.g. broken internal assert / NameError / SyntaxError)
+            let is_harness_bug = fail_out.contains("Traceback (most recent call last):")
+                && (fail_out.contains("AssertionError:")
+                    || fail_out.contains("NameError:")
+                    || fail_out.contains("SyntaxError:")
+                    || fail_out.contains("ModuleNotFoundError:")
+                    || fail_out.contains("IndentationError:"));
+            if is_harness_bug {
+                res.rejected_checks
+                    .push(format!("{} (check script itself crashed with Python traceback)", cname));
                 continue;
             }
             let prefix = format!("r{:02}_", round_num);
@@ -875,6 +895,7 @@ pub async fn run_ratchet(
     anchor: String,
     raiser_turns: usize,
     max_batch_tokens: u64,
+    promote_incremental: bool,
     quiet: bool,
     teaching: Option<TeachingBundle>,
 ) -> Result<RatchetSummary> {
@@ -1168,6 +1189,15 @@ pub async fn run_ratchet(
             }
         } else {
             log(&format!("[ratchet] no challenger met zero-regression gate in round {}", rnum));
+        }
+
+        // Incremental promotion: sync verified champion into project/artifacts/ right after each round
+        // so an outer timeout in a later round never loses a passing Champion.
+        if promote_incremental && champ_advanced {
+            if let Some(ref cdir) = champion_dir {
+                let dst = project_dir.join("artifacts");
+                let _ = copy_tree_cow(cdir, &dst);
+            }
         }
 
         // Evaporate any Bar-Raiser check uncracked across 2 consecutive rounds
