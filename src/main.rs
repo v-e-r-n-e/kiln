@@ -921,4 +921,22 @@ mod tests {
             "should not re-compose the same ant pair twice"
         );
     }
+
+    #[test]
+    fn test_parse_subtasks_json_validation_and_micro_check_matching() {
+        use crate::evolve::parse_subtasks_json;
+        let td = std::env::temp_dir().join(format!("kiln-mc-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(&td).unwrap();
+        fs::write(td.join("marshal_c_lists.sh"), "#!/usr/bin/env bash\necho ok\n").unwrap();
+
+        let broken = r#"{"subtasks": [{"slug": "marshal-c-lists", "directive": "oops"),]}"#;
+        assert!(parse_subtasks_json(broken, 4, &td).is_empty());
+
+        let valid = r#"{"subtasks": [{"slug": "marshal-c-lists", "title": "Marshal", "target_symbol": "solve", "time_share_pct": 72.0, "directive": "Use Python.h", "ants": 2}]}"#;
+        let parsed = parse_subtasks_json(valid, 4, &td);
+        assert_eq!(parsed.len(), 1);
+        assert!(parsed[0].micro_check.as_deref().unwrap_or("").ends_with("marshal_c_lists.sh"));
+        let _ = fs::remove_dir_all(&td);
+    }
 }

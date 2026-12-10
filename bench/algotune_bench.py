@@ -102,8 +102,11 @@ def load_solver(solver_path: Path):
     parent = str(solver_path.parent.resolve())
     if parent not in sys.path:
         sys.path.insert(0, parent)
-    spec = importlib.util.spec_from_file_location("candidate_solver", solver_path)
+    mod_name = solver_path.stem  # "solver" — matches solver.py on sys.path for Numba cache=True
+    sys.modules.pop(mod_name, None)
+    spec = importlib.util.spec_from_file_location(mod_name, solver_path)
     mod = importlib.util.module_from_spec(spec)
+    sys.modules[mod_name] = mod
     spec.loader.exec_module(mod)
     if not hasattr(mod, "Solver"):
         raise AttributeError("solver.py must define class Solver with solve(self, problem)")
@@ -614,9 +617,9 @@ def run_one_task(
                 "--ants", str(evolve_ants),
                 "-j", str(evolve_conc),
                 "--exec-slots", str(exec_slots),
-                "--ant-turns", "16",
+                "--ant-turns", "22",
                 "--seed-turns", "28",
-                "--macro-every", "4",
+                "--macro-every", str(max(3, evolve_conc)),
                 "--niches", "opt",
                 "--raiser-every", "0",
                 "--anchor", "C/SIMD + Numba + algorithmic HPC specialist",

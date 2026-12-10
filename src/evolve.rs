@@ -26,7 +26,7 @@ use anyhow::{bail, Result};
 use chrono::Local;
 use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
-use tokio::sync::{Mutex, Semaphore};
+use tokio::sync::Mutex;
 
 use crate::llm::{bash_tool_schema, extract_bash_args, LLMClient};
 use crate::mcp::MCPProxy;
@@ -204,10 +204,8 @@ struct SharedState {
     accepted_count: usize,
     total_tokens: u64,
     next_raiser_at: usize,
-    raiser_running: bool,
-    next_macro_at: usize,
-    macro_running: bool,
     macro_pass_num: usize,
+    last_profiled_ant_id: Option<String>,
     detected_opt_mode: bool,
 }
 
@@ -489,7 +487,7 @@ fn write_experiments_md(
     let _ = fs::write(path, lines.join("\n") + "\n");
 }
 
-fn parse_subtasks_json(raw: &str, subtask_budget: usize, micro_checks_dir: &Path) -> Vec<SubTask> {
+pub fn parse_subtasks_json(raw: &str, subtask_budget: usize, micro_checks_dir: &Path) -> Vec<SubTask> {
     let mut json_text = raw.trim().to_string();
     if json_text.contains("```") {
         for part in json_text.split("```") {
@@ -547,12 +545,15 @@ fn parse_subtasks_json(raw: &str, subtask_budget: usize, micro_checks_dir: &Path
                 .and_then(|v| v.as_u64())
                 .unwrap_or(2)
                 .clamp(1, subtask_budget.max(1) as u64) as usize;
-            let mc_cand = micro_checks_dir.join(format!("{}.sh", slug));
-            let micro_check = if mc_cand.is_file() {
-                Some(mc_cand.display().to_string())
-            } else {
-                None
-            };
+            let mc_candidates = [
+                micro_checks_dir.join(format!("{}.sh", slug)),
+                micro_checks_dir.join(format!("{}.sh", slug.replace('-', "_"))),
+                micro_checks_dir.join(format!("{}.sh", slug.replace('_', "-"))),
+            ];
+            let micro_check = mc_candidates
+                .into_iter()
+                .find(|p| p.is_file())
+                .map(|p| p.display().to_string());
             if !directive.is_empty() {
                 out.push(SubTask {
                     slug,
@@ -591,12 +592,12 @@ async fn run_macro_profiler(
     config: &RunConfig,
     teaching: &TeachingBundle,
     experiments: &[ExperimentEntry],
-    remaining_ants: usize,
+    wave_budget: usize,
     is_opt_mode: bool,
     anchor: &str,
     quiet: bool,
 ) -> (Vec<SubTask>, String, u64) {
-    let subtask_budget = ((remaining_ants * 3) / 4).max(2);
+    let subtask_budget = wave_budget.max(2);
     let work_dir = profiler_root.join("work");
     let dummy_arts = profiler_root.join("artifacts");
     let local_mc_dir = work_dir.join("micro_checks");
@@ -651,11 +652,11 @@ async fn run_macro_profiler(
              You have {} bash turns (budget ~180s). Be FAST and EMPIRICAL:\n\
              1. Spend turns 1-3 running ONE concise profiling script via `bash` to MEASURE exact millisecond & % breakdowns of `$KILN_CHAMPION`.\n\
              2. Immediately write `{}/profile.md` (<=35 lines) summarizing the measured phase timings, bottleneck percentages, and theoretical speed floor.\n\
-             3. Optionally write fast (<3s) micro-benchmark scripts to `{}/micro_checks/<slug>.sh` (executable bash reading `$KILN_ARTIFACTS`, exiting 0, printing micro-timing for that single component).\n\
-             4. Immediately write `{}/subtasks.json` allocating {} total ants across 2 to 4 ORTHOGONAL, NON-OVERLAPPING sub-tasks:\n\
-                {{\"subtasks\": [{{\"slug\": \"short-slug\", \"title\": \"Short Title\", \"target_symbol\": \"file.py:fn_or_kernel\", \"time_share_pct\": 62.0, \"directive\": \"Concrete measured bottleneck & surgical technique\", \"ants\": 3}}]}}\n\
-             DO NOT propose ideas that already failed in EXPERIMENTS.md. Stop calling tools once `profile.md` and `subtasks.json` exist.",
-            sb.inputs_path, champ_vis, sb.work_path, mode_guide, max_turns, sb.work_path, sb.work_path, sb.work_path, subtask_budget
+             3. Optionally write fast (<3s) micro-benchmark scripts to `{}/micro_checks/<slug>.sh` (executable bash reading `$KILN_ARTIFACTS`, exiting 0, printing micro-timing for that single component; filename MUST match `slug` exactly).\n\
+             4. Immediately write `{}/subtasks.json` using `python3 -c 'import json; ...'` (so it is 100% valid JSON!) allocating {} wave ants across 2 to 3 ORTHOGONAL, NON-OVERLAPPING sub-tasks (sum of `ants` == {}):\n\
+                {{\"subtasks\": [{{\"slug\": \"short-slug\", \"title\": \"Short Title\", \"target_symbol\": \"file.py:fn_or_kernel\", \"time_share_pct\": 62.0, \"directive\": \"Concrete measured bottleneck, exact compile flags / prototype verified in bash, and surgical technique\", \"ants\": 2}}]}}\n\
+             DO NOT propose ideas that already failed in EXPERIMENTS.md. Stop calling tools once `profile.md` and valid `subtasks.json` exist.",
+            sb.inputs_path, champ_vis, sb.work_path, mode_guide, max_turns, sb.work_path, sb.work_path, sb.work_path, subtask_budget, subtask_budget
         );
 
         let user_seed = format!(
@@ -701,11 +702,21 @@ async fn run_macro_profiler(
                     .to_string()
                 };
 
-                let has_st = work_dir.join("subtasks.json").is_file();
-                let wall_now = start.elapsed().as_secs();
-                if (turn >= max_turns.saturating_sub(3) || wall_now >= 95) && !has_st && turn < max_turns {
+                let st_path = work_dir.join("subtasks.json");
+                let st_valid = fs::read_to_string(&st_path)
+                    .ok()
+                    .map(|raw| !parse_subtasks_json(&raw, subtask_budget, &local_mc_dir).is_empty())
+                    .unwrap_or(false);
+                if st_path.is_file() && !st_valid {
                     out_txt.push_str(&format!(
-                        "\n[kiln macro-profiler: STOP PROFILING! Write {}/profile.md and {}/subtasks.json in your VERY NEXT tool call NOW ({}s elapsed / {} turns left).]",
+                        "\n[kiln macro-profiler ERROR: {}/subtasks.json failed JSON parsing! Rewrite it cleanly via `python3 -c 'import json; json.dump(...)'` in your next tool call.]",
+                        sb.work_path
+                    ));
+                }
+                let wall_now = start.elapsed().as_secs();
+                if (turn >= max_turns.saturating_sub(3) || wall_now >= 95) && !st_valid && turn < max_turns {
+                    out_txt.push_str(&format!(
+                        "\n[kiln macro-profiler: STOP PROFILING! Write {}/profile.md and valid {}/subtasks.json via python3 json.dump in your VERY NEXT tool call NOW ({}s elapsed / {} turns left).]",
                         sb.work_path, sb.work_path, wall_now, max_turns - turn
                     ));
                 }
@@ -716,28 +727,37 @@ async fn run_macro_profiler(
                 }));
             }
 
-            if work_dir.join("subtasks.json").is_file() && work_dir.join("profile.md").is_file() {
+            let st_ok_now = fs::read_to_string(work_dir.join("subtasks.json"))
+                .ok()
+                .map(|raw| !parse_subtasks_json(&raw, subtask_budget, &local_mc_dir).is_empty())
+                .unwrap_or(false);
+            if st_ok_now && work_dir.join("profile.md").is_file() {
                 break;
             }
         }
 
-        // Guaranteed synthesis fallback: if profiler ran out of turns/wall before writing subtasks.json,
+        // Guaranteed synthesis fallback: if profiler ran out of turns/wall or wrote invalid JSON,
         // ask once with tools=None so measured profiling data is NEVER wasted!
-        if !work_dir.join("subtasks.json").is_file() {
+        let st_ok_final = fs::read_to_string(work_dir.join("subtasks.json"))
+            .ok()
+            .map(|raw| !parse_subtasks_json(&raw, subtask_budget, &local_mc_dir).is_empty())
+            .unwrap_or(false);
+        if !st_ok_final {
             messages.push(json!({
                 "role": "user",
                 "content": format!(
-                    "Time is up for bash profiling. Based ONLY on the measurements you just collected above, \
+                    "Time is up for bash profiling (or subtasks.json had invalid JSON). Based ONLY on the measurements you just collected above, \
                      reply ONLY with valid JSON matching:\n\
                      {{\"profile_summary\": \"concise <=15-line markdown table of measured phase timings and % share\", \
-                       \"subtasks\": [{{\"slug\": \"short-slug\", \"title\": \"Short Title\", \"target_symbol\": \"file:fn\", \"time_share_pct\": 60.0, \"directive\": \"Concrete measured bottleneck & surgical optimization\", \"ants\": 3}}]}}\n\
-                     Allocate {} total ants across 2-4 orthogonal sub-tasks.",
+                       \"subtasks\": [{{\"slug\": \"short-slug\", \"title\": \"Short Title\", \"target_symbol\": \"file:fn\", \"time_share_pct\": 60.0, \"directive\": \"Concrete measured bottleneck & surgical optimization\", \"ants\": 2}}]}}\n\
+                     Allocate {} wave ants across 2-3 orthogonal sub-tasks.",
                     subtask_budget
                 )
             }));
             if let Ok(synth) = llm.chat(&messages, None, Some(0.2)).await {
                 total_toks += synth.total_tokens;
                 last_content = synth.content.clone();
+                let _ = fs::write(work_dir.join("subtasks.json"), &synth.content);
                 // Extract profile_summary if profile.md wasn't written either
                 if !work_dir.join("profile.md").is_file() {
                     let mut jt = synth.content.trim().to_string();
@@ -1146,13 +1166,6 @@ pub async fn run_evolve(
         }
     }
 
-    // Trigger first profile-guided decomposition early (after 2 ants) so sub-task evolution starts right away!
-    let first_macro = if macro_every > 0 {
-        macro_every.min(2)
-    } else {
-        usize::MAX
-    };
-
     let state = Arc::new(Mutex::new(SharedState {
         archive: initial_archive,
         ratchet_checks: Vec::new(),
@@ -1167,39 +1180,47 @@ pub async fn run_evolve(
         accepted_count: 0,
         total_tokens: 0,
         next_raiser_at: if raiser_every > 0 { raiser_every } else { usize::MAX },
-        raiser_running: false,
-        next_macro_at: first_macro,
-        macro_running: false,
         macro_pass_num: 0,
+        last_profiled_ant_id: None,
         detected_opt_mode: initial_opt_mode,
     }));
 
     let eff_conc = concurrency.max(1).min(total_ants.max(1));
-    let worker_gate = Arc::new(Semaphore::new(eff_conc));
 
     let mut ant_cfg = config.clone();
     ant_cfg.max_epochs = 1;
     ant_cfg.max_turns_per_epoch = ant_turns.max(2);
 
     log(&format!(
-        "=== EVOLVE v0.5 PROFILE-GUIDED HIERARCHICAL | ants={}, conc={}, slots={}, ant_turns={}, seed_turns={}, macro_every={}, raiser_every={}, niches={} ===",
+        "=== EVOLVE v0.5.2 PROFILE-GUIDED WAVE HIERARCHICAL | ants={}, conc={}, slots={}, ant_turns={}, seed_turns={}, macro_every={}, raiser_every={}, niches={} ===",
         total_ants, eff_conc, exec_slots_count, ant_turns, seed_turns, macro_every, raiser_every,
         if initial_opt_mode { "opt" } else { niche_mode.as_str() }
     ));
 
-    let mut handles = Vec::with_capacity(total_ants);
-    let mut sample_backend = config.sandbox.backend.clone();
-    let niche_mode_arc = Arc::new(niche_mode.clone());
+    struct AntJob {
+        idx: usize,
+        kind: &'static str,
+        lineage_name: &'static str,
+        lineage_guide: &'static str,
+        assigned_subtask: Option<SubTask>,
+        compose_pair: Option<(SubTask, SubTask)>,
+        parent_a: Option<ArchiveEntry>,
+        parent_b: Option<ArchiveEntry>,
+        active_checks: Vec<PathBuf>,
+        critique: String,
+        profile_md: String,
+        notebook: String,
+    }
 
-    for idx in 1..=total_ants {
-        let gate = worker_gate.clone();
+    let mut sample_backend = config.sandbox.backend.clone();
+    let proj_art_root_base = project_dir.join("artifacts");
+
+    let spawn_job = |job: AntJob| {
         let st_arc = state.clone();
         let inp = inputs_dir.clone();
-        let proj_art_root = project_dir.join("artifacts");
+        let proj_art_root = proj_art_root_base.clone();
         let bdir = batch_dir.clone();
         let adir_root = archive_dir.clone();
-        let rc_dir = ratchet_checks_dir.clone();
-        let mc_dir = micro_checks_dir.clone();
         let exp_path = experiments_path.clone();
         let cfg_ant = ant_cfg.clone();
         let cfg_full = config.clone();
@@ -1208,172 +1229,24 @@ pub async fn run_evolve(
         let msum_c = mcp_summary.clone();
         let hard_c = hard_check_names.clone();
         let anchor_c = anchor.clone();
-        let nmode_c = niche_mode_arc.clone();
 
-        let temp = Some(((0.35 + 0.55 * ((idx % 10) as f64 / 9.0)) * 100.0).round() / 100.0);
+        let temp = Some(((0.35 + 0.55 * ((job.idx % 10) as f64 / 9.0)) * 100.0).round() / 100.0);
         let worker_llm = base_llm.clone_with_temp(temp);
-        let raiser_c = raiser_llm.clone();
 
-        handles.push(tokio::spawn(async move {
-            let _permit = gate.acquire_owned().await.expect("worker_gate");
-            let ant_id = format!("ant-{:04}", idx);
+        tokio::spawn(async move {
+            let ant_id = format!("ant-{:04}", job.idx);
             let run_dir = bdir.join(&ant_id);
-
-            // Snapshot assignment: priority order -> seed -> compose (2 orthogonal winners!) -> macro-leap (25%) -> subtask -> crossover/mutate
-            let (
-                kind,
-                lineage_name,
-                lineage_guide,
-                assigned_subtask,
-                compose_pair,
-                parent_a,
-                parent_b,
-                active_checks,
-                critique,
-                profile_md,
-                notebook,
-                skip,
-            ) = {
-                let mut g = st_arc.lock().await;
-                if g.total_tokens >= max_batch_tokens {
-                    (
-                        "skip",
-                        "",
-                        "",
-                        None,
-                        None,
-                        None,
-                        None,
-                        Vec::new(),
-                        String::new(),
-                        String::new(),
-                        String::new(),
-                        true,
-                    )
-                } else {
-                    let is_opt = match nmode_c.as_str() {
-                        "opt" => true,
-                        "app" => false,
-                        _ => g.detected_opt_mode,
-                    };
-                    let lineages = if is_opt { OPT_LINEAGES } else { APP_LINEAGES };
-                    let (lname, lguide) = lineages[(idx - 1) % lineages.len()];
-                    let residents: Vec<ArchiveEntry> = g.archive.values().cloned().collect();
-                    let checks = g.ratchet_checks.clone();
-                    let crit = g.latest_critique.clone();
-                    let prof = g.latest_profile.clone();
-                    let nb = render_lab_notebook_prompt(&g.experiments, 2800);
-
-                    if residents.is_empty() {
-                        ("seed", lname, lguide, None, None, None, None, checks, crit, prof, nb, false)
-                    } else if let Some((st_a, st_b)) = {
-                        let mut cp = std::mem::take(&mut g.composed_pairs);
-                        let res = find_composable_pair(&g.subtasks, &mut cp);
-                        g.composed_pairs = cp;
-                        res
-                    } {
-                        // AUTOMATIC COMPONENT COMPOSER: graft two orthogonal sub-task breakthroughs!
-                        let pa_dir = st_a.best_artifacts_dir.clone().unwrap_or_default();
-                        let pb_dir = st_b.best_artifacts_dir.clone().unwrap_or_default();
-                        let pa_id = st_a.best_ant_id.clone().unwrap_or_default();
-                        let pb_id = st_b.best_ant_id.clone().unwrap_or_default();
-                        let pa = residents
-                            .iter()
-                            .find(|r| r.ant_id == pa_id)
-                            .cloned()
-                            .unwrap_or_else(|| ArchiveEntry {
-                                niche: format!("compose:{}", st_a.slug),
-                                lineage: lname.to_string(),
-                                size_bucket: "balanced".to_string(),
-                                ant_id: pa_id,
-                                generation: 2,
-                                checks_passed: 1,
-                                checks_total: 1,
-                                score: st_a.best_score,
-                                check_time_s: 0.0,
-                                artifact_bytes: 0,
-                                artifacts_dir: pa_dir,
-                                parent_a: None,
-                                parent_b: None,
-                            });
-                        let pb = residents
-                            .iter()
-                            .find(|r| r.ant_id == pb_id)
-                            .cloned()
-                            .unwrap_or_else(|| ArchiveEntry {
-                                niche: format!("compose:{}", st_b.slug),
-                                lineage: lname.to_string(),
-                                size_bucket: "balanced".to_string(),
-                                ant_id: pb_id,
-                                generation: 2,
-                                checks_passed: 1,
-                                checks_total: 1,
-                                score: st_b.best_score,
-                                check_time_s: 0.0,
-                                artifact_bytes: 0,
-                                artifacts_dir: pb_dir,
-                                parent_a: None,
-                                parent_b: None,
-                            });
-                        (
-                            "compose",
-                            lname,
-                            lguide,
-                            None,
-                            Some((st_a, st_b)),
-                            Some(pa),
-                            Some(pb),
-                            checks,
-                            crit,
-                            prof,
-                            nb,
-                            false,
-                        )
-                    } else if idx % 4 == 0 {
-                        // 25% reserve for deep Macro-Leap (whole-paradigm shift) or archive Crossover
-                        if residents.len() >= 2 && idx % 8 == 0 {
-                            let pa = best_resident(&g.archive)
-                                .unwrap_or_else(|| residents[(idx * 7) % residents.len()].clone());
-                            let pb = residents
-                                .iter()
-                                .find(|r| r.niche != pa.niche)
-                                .cloned()
-                                .unwrap_or_else(|| residents[(idx * 13 + 1) % residents.len()].clone());
-                            ("crossover", lname, lguide, None, None, Some(pa), Some(pb), checks, crit, prof, nb, false)
-                        } else {
-                            let pa = best_resident(&g.archive)
-                                .unwrap_or_else(|| residents[0].clone());
-                            let leap_l = if is_opt { OPT_LINEAGES[3] } else { APP_LINEAGES[3] };
-                            ("macro-leap", leap_l.0, leap_l.1, None, None, Some(pa), None, checks, crit, prof, nb, false)
-                        }
-                    } else if let Some(st) = pick_subtask(&mut g.subtasks) {
-                        let pa = best_resident(&g.archive)
-                            .unwrap_or_else(|| residents[(idx * 5) % residents.len()].clone());
-                        ("subtask", lname, lguide, Some(st), None, Some(pa), None, checks, crit, prof, nb, false)
-                    } else if residents.len() >= 2 && idx % 3 == 0 {
-                        let pa = residents[(idx * 7) % residents.len()].clone();
-                        let pb_idx = ((idx * 13) + 1) % residents.len();
-                        let pb = if residents[pb_idx].niche == pa.niche {
-                            residents[(pb_idx + 1) % residents.len()].clone()
-                        } else {
-                            residents[pb_idx].clone()
-                        };
-                        ("crossover", lname, lguide, None, None, Some(pa), Some(pb), checks, crit, prof, nb, false)
-                    } else {
-                        let pa = if idx % 2 == 0 {
-                            best_resident(&g.archive)
-                                .unwrap_or_else(|| residents[(idx * 5) % residents.len()].clone())
-                        } else {
-                            residents[(idx * 5) % residents.len()].clone()
-                        };
-                        ("mutate", lname, lguide, None, None, Some(pa), None, checks, crit, prof, nb, false)
-                    }
-                }
-            };
-
-            if skip {
-                return None;
-            }
+            let kind = job.kind;
+            let lineage_name = job.lineage_name;
+            let lineage_guide = job.lineage_guide;
+            let assigned_subtask = job.assigned_subtask;
+            let compose_pair = job.compose_pair;
+            let parent_a = job.parent_a;
+            let parent_b = job.parent_b;
+            let active_checks = job.active_checks;
+            let critique = job.critique;
+            let profile_md = job.profile_md;
+            let notebook = job.notebook;
 
             let seed_art_dir = parent_a.as_ref().map(|p| PathBuf::from(&p.artifacts_dir));
             let ref_champ_dir = parent_b.as_ref().map(|p| PathBuf::from(&p.artifacts_dir));
@@ -1438,7 +1311,7 @@ pub async fn run_evolve(
                         "Ant {} (MACRO-LEAP EXPLORER, lineage={}): {}\n\
                          Current Champion ({}, niche={}) is pre-loaded in `$KILN_ARTIFACTS` as a reference.{}\n\
                          DO NOT make a tiny tweak. Read the measured profile & Lab Notebook below so you don't repeat dead ends, \
-                         and execute a bold architectural/algorithmic paradigm leap (e.g., bit-parallel AVX2 C, CPython C-API zero-copy marshaling, \
+                         and execute a bold architectural/algorithmic paradigm leap (e.g., bit-parallel AVX2/AVX-512 C, CPython C-API zero-copy marshaling, \
                          asymptotically superior algorithm). Verify all checks pass before stopping.{}{}{}{}",
                         ant_id, lineage_name, lineage_guide, pa.ant_id, pa.niche, score_hint, profile_block, notebook, critique, note_footer
                     )
@@ -1521,11 +1394,14 @@ pub async fn run_evolve(
                 }
             };
 
-            // Deep runway for seed, macro-leap, and compose ants; focused runway for sub-task micro-ants
+            // Deep runway for seed, macro-leap, and compose ants; extra wall headroom for compose
             let mut my_cfg = cfg_ant;
             if matches!(kind, "seed" | "macro-leap" | "compose") {
                 my_cfg.max_epochs = cfg_full.max_epochs.min(2);
                 my_cfg.max_turns_per_epoch = seed_turns.max(ant_turns);
+            }
+            if kind == "compose" {
+                my_cfg.max_wall_s = my_cfg.max_wall_s.map(|w| w.saturating_add(60));
             }
 
             let summary = run_single_with_ref(
@@ -1582,8 +1458,6 @@ pub async fn run_evolve(
                 String::new()
             };
 
-            let mut trigger_raiser: Option<(usize, PathBuf, Vec<String>)> = None;
-            let mut trigger_macro: Option<(usize, PathBuf, Vec<ExperimentEntry>, usize, bool)> = None;
             let mut accepted = false;
             let assigned_slug = assigned_subtask
                 .as_ref()
@@ -1675,23 +1549,6 @@ pub async fn run_evolve(
                                     g.archive.len()
                                 );
                             }
-                            if g.accepted_count >= g.next_raiser_at && !g.raiser_running {
-                                if let Some(top) = best_resident(&g.archive) {
-                                    g.raiser_running = true;
-                                    g.next_raiser_at = g.accepted_count + raiser_every;
-                                    let shift_num = g.bar_raisers.len() + 1;
-                                    let existing: Vec<String> = hard_c
-                                        .iter()
-                                        .cloned()
-                                        .chain(
-                                            g.ratchet_checks
-                                                .iter()
-                                                .filter_map(|p| p.file_name().and_then(|s| s.to_str()).map(String::from)),
-                                        )
-                                        .collect();
-                                    trigger_raiser = Some((shift_num, PathBuf::from(top.artifacts_dir), existing));
-                                }
-                            }
                         }
                     }
                 }
@@ -1701,11 +1558,11 @@ pub async fn run_evolve(
                     if let Some(st) = g.subtasks.iter_mut().find(|s| s.slug == st_info.slug) {
                         let parent_score = parent_a.as_ref().and_then(|p| p.score);
                         let beat_parent = match (summary.score, parent_score) {
-                            (Some(ns), Some(ps)) => ns > ps * 1.01,
+                            (Some(ns), Some(ps)) => ns > ps * 1.02,
                             (Some(_), None) => true,
                             _ => false,
                         };
-                        if hard_ok && (accepted || beat_global || beat_parent) {
+                        if hard_ok && (beat_global || beat_parent || (accepted && parent_score.is_none())) {
                             let is_new_st_best = match (summary.score, st.best_score) {
                                 (Some(ns), Some(os)) => ns > os,
                                 (Some(_), None) => true,
@@ -1764,138 +1621,410 @@ pub async fn run_evolve(
                     tokens: summary.total_tokens,
                     duration_s: summary.duration_s,
                 });
-
-                let rem_ants = total_ants.saturating_sub(g.completed_count);
-                if macro_every > 0
-                    && g.completed_count >= g.next_macro_at
-                    && !g.macro_running
-                    && rem_ants >= 2
-                {
-                    if let Some(top) = best_resident(&g.archive) {
-                        g.macro_running = true;
-                        g.macro_pass_num += 1;
-                        let pnum = g.macro_pass_num;
-                        g.next_macro_at = g.completed_count + macro_every;
-                        let is_opt = match nmode_c.as_str() {
-                            "opt" => true,
-                            "app" => false,
-                            _ => g.detected_opt_mode,
-                        };
-                        trigger_macro = Some((
-                            pnum,
-                            PathBuf::from(top.artifacts_dir),
-                            g.experiments.clone(),
-                            rem_ants,
-                            is_opt,
-                        ));
-                    }
-                }
-            }
-
-            // Bash-Enabled Macro Profiler pass: measures Champion phases, emits profile.md + micro_checks + subtasks!
-            if let Some((pnum, top_dir, exp_snap, rem_ants, is_opt)) = trigger_macro {
-                let (new_tasks, prof_md, mtoks) = run_macro_profiler(
-                    pnum,
-                    &raiser_c,
-                    &inp,
-                    &top_dir,
-                    &bdir.join(format!("macro-profiler-{:02}", pnum)),
-                    &mc_dir,
-                    &cfg_full,
-                    &teach_c,
-                    &exp_snap,
-                    rem_ants,
-                    is_opt,
-                    &anchor_c,
-                    quiet,
-                )
-                .await;
-                let mut g = st_arc.lock().await;
-                g.total_tokens += mtoks;
-                if !prof_md.is_empty() {
-                    g.latest_profile = prof_md;
-                    let _ = fs::write(bdir.join("profile.md"), &g.latest_profile);
-                }
-                if !new_tasks.is_empty() {
-                    if !quiet {
-                        let slugs: Vec<String> = new_tasks
-                            .iter()
-                            .map(|t| {
-                                let sh = t
-                                    .time_share_pct
-                                    .map(|p| format!(":{:.0}%", p))
-                                    .unwrap_or_default();
-                                format!("{}{}({})", t.slug, sh, t.allocated_ants)
-                            })
-                            .collect();
-                        eprintln!(
-                            "[macro-profiler-{}] decomposed {} remaining ants -> {}",
-                            pnum,
-                            rem_ants,
-                            slugs.join(", ")
-                        );
-                    }
-                    g.subtasks = new_tasks;
-                    let _ = fs::write(
-                        bdir.join("subtasks.json"),
-                        serde_json::to_string_pretty(&g.subtasks).unwrap_or_default(),
-                    );
-                    write_experiments_md(&exp_path, &g.experiments, &g.subtasks, &g.latest_profile);
-                }
-                g.macro_running = false;
-            }
-
-            // Periodic Executable Bar-Raiser environmental shift
-            if let Some((shift_num, top_dir, existing_names)) = trigger_raiser {
-                let br = run_bar_raiser(
-                    shift_num,
-                    &inp,
-                    &top_dir,
-                    &bdir.join(format!("bar-raiser-{:02}", shift_num)),
-                    &rc_dir,
-                    &existing_names,
-                    &raiser_c,
-                    &cfg_full,
-                    &teach_c,
-                    &anchor_c,
-                    18,
-                    quiet,
-                )
-                .await;
-                let mut g = st_arc.lock().await;
-                g.total_tokens += br.prompt_tokens + br.completion_tokens;
-                for cname in &br.accepted_checks {
-                    let p = rc_dir.join(cname);
-                    if p.is_file() && !g.ratchet_checks.contains(&p) {
-                        g.ratchet_checks.push(p);
-                    }
-                }
-                if !br.critique.is_empty() || !br.accepted_checks.is_empty() {
-                    let mut blocks = Vec::new();
-                    for name in &br.accepted_checks {
-                        if let Some(diag) = br.accepted_failures.get(name) {
-                            blocks.push(format!("### {}\n```\n{}\n```", name, diag));
-                        }
-                    }
-                    g.latest_critique = format!(
-                        "Bar-Raiser Shift {} ({}):\n{}\n\n{}",
-                        shift_num,
-                        br.tier,
-                        blocks.join("\n"),
-                        br.critique
-                    );
-                }
-                g.bar_raisers.push(br);
-                g.raiser_running = false;
             }
 
             Some(summary.backend)
-        }));
-    }
+        })
+    };
 
-    for h in handles {
-        if let Ok(Some(bk)) = h.await {
-            sample_backend = bk;
+    // Synchronized Macro Wave Loop:
+    //   Phase 0: Seed Wave (parallel until >= 1 valid Champion exists)
+    //   Phase 1+: Immediate Compose (if >= 2 orthogonal subtasks won)
+    //          -> Synchronous Macro Profiler (measures live Champion BEFORE wave starts!)
+    //          -> Parallel Subtask / Macro-Leap Wave
+    //          -> Periodic Bar-Raiser (if enabled)
+    let mut next_idx: usize = 1;
+    while next_idx <= total_ants {
+        {
+            let g = state.lock().await;
+            if g.total_tokens >= max_batch_tokens {
+                break;
+            }
+        }
+
+        // Phase 0: Seed Wave while archive is empty
+        let archive_empty = state.lock().await.archive.is_empty();
+        if archive_empty {
+            let rem = total_ants - next_idx + 1;
+            let seed_n = rem.min(eff_conc.min(3));
+            let mut jobs = Vec::with_capacity(seed_n);
+            {
+                let g = state.lock().await;
+                let is_opt = match niche_mode.as_str() {
+                    "opt" => true,
+                    "app" => false,
+                    _ => g.detected_opt_mode,
+                };
+                let lineages = if is_opt { OPT_LINEAGES } else { APP_LINEAGES };
+                let checks = g.ratchet_checks.clone();
+                let crit = g.latest_critique.clone();
+                let prof = g.latest_profile.clone();
+                let nb = render_lab_notebook_prompt(&g.experiments, 2800);
+                for _ in 0..seed_n {
+                    let idx = next_idx;
+                    next_idx += 1;
+                    let (lname, lguide) = lineages[(idx - 1) % lineages.len()];
+                    jobs.push(AntJob {
+                        idx,
+                        kind: "seed",
+                        lineage_name: lname,
+                        lineage_guide: lguide,
+                        assigned_subtask: None,
+                        compose_pair: None,
+                        parent_a: None,
+                        parent_b: None,
+                        active_checks: checks.clone(),
+                        critique: crit.clone(),
+                        profile_md: prof.clone(),
+                        notebook: nb.clone(),
+                    });
+                }
+            }
+            let handles: Vec<_> = jobs.into_iter().map(&spawn_job).collect();
+            for h in handles {
+                if let Ok(Some(bk)) = h.await {
+                    sample_backend = bk;
+                }
+            }
+            continue;
+        }
+
+        // Step 1: Immediate Component Composer — runs BEFORE any re-profile can replace subtasks!
+        let compose_job: Option<AntJob> = {
+            let mut g = state.lock().await;
+            let mut cp = std::mem::take(&mut g.composed_pairs);
+            let pair = find_composable_pair(&g.subtasks, &mut cp);
+            g.composed_pairs = cp;
+            pair.map(|(st_a, st_b)| {
+                let idx = next_idx;
+                next_idx += 1;
+                let is_opt = match niche_mode.as_str() {
+                    "opt" => true,
+                    "app" => false,
+                    _ => g.detected_opt_mode,
+                };
+                let lineages = if is_opt { OPT_LINEAGES } else { APP_LINEAGES };
+                let (lname, lguide) = lineages[(idx - 1) % lineages.len()];
+                let residents: Vec<ArchiveEntry> = g.archive.values().cloned().collect();
+                let pa_dir = st_a.best_artifacts_dir.clone().unwrap_or_default();
+                let pb_dir = st_b.best_artifacts_dir.clone().unwrap_or_default();
+                let pa_id = st_a.best_ant_id.clone().unwrap_or_default();
+                let pb_id = st_b.best_ant_id.clone().unwrap_or_default();
+                let pa = residents
+                    .iter()
+                    .find(|r| r.ant_id == pa_id)
+                    .cloned()
+                    .unwrap_or_else(|| ArchiveEntry {
+                        niche: format!("compose:{}", st_a.slug),
+                        lineage: lname.to_string(),
+                        size_bucket: "balanced".to_string(),
+                        ant_id: pa_id,
+                        generation: 2,
+                        checks_passed: 1,
+                        checks_total: 1,
+                        score: st_a.best_score,
+                        check_time_s: 0.0,
+                        artifact_bytes: 0,
+                        artifacts_dir: pa_dir,
+                        parent_a: None,
+                        parent_b: None,
+                    });
+                let pb = residents
+                    .iter()
+                    .find(|r| r.ant_id == pb_id)
+                    .cloned()
+                    .unwrap_or_else(|| ArchiveEntry {
+                        niche: format!("compose:{}", st_b.slug),
+                        lineage: lname.to_string(),
+                        size_bucket: "balanced".to_string(),
+                        ant_id: pb_id,
+                        generation: 2,
+                        checks_passed: 1,
+                        checks_total: 1,
+                        score: st_b.best_score,
+                        check_time_s: 0.0,
+                        artifact_bytes: 0,
+                        artifacts_dir: pb_dir,
+                        parent_a: None,
+                        parent_b: None,
+                    });
+                if !quiet {
+                    eprintln!(
+                        "[evolve] COMPOSING ant-{:04}: {} ({}) + {} ({})",
+                        idx, st_a.slug, pa.ant_id, st_b.slug, pb.ant_id
+                    );
+                }
+                AntJob {
+                    idx,
+                    kind: "compose",
+                    lineage_name: lname,
+                    lineage_guide: lguide,
+                    assigned_subtask: None,
+                    compose_pair: Some((st_a, st_b)),
+                    parent_a: Some(pa),
+                    parent_b: Some(pb),
+                    active_checks: g.ratchet_checks.clone(),
+                    critique: g.latest_critique.clone(),
+                    profile_md: g.latest_profile.clone(),
+                    notebook: render_lab_notebook_prompt(&g.experiments, 2800),
+                }
+            })
+        };
+        if let Some(job) = compose_job {
+            if let Ok(Some(bk)) = spawn_job(job).await {
+                sample_backend = bk;
+            }
+            continue;
+        }
+
+        // Step 2: Synchronous Macro Profiler Gate — completes BEFORE wave ants launch!
+        let rem = total_ants - next_idx + 1;
+        let macro_req = {
+            let g = state.lock().await;
+            let top = best_resident(&g.archive);
+            let has_active_unspent = g
+                .subtasks
+                .iter()
+                .any(|st| st.active && st.ants_spent < st.allocated_ants);
+            let champ_changed = top
+                .as_ref()
+                .map(|t| Some(t.ant_id.clone()) != g.last_profiled_ant_id)
+                .unwrap_or(false);
+            if macro_every > 0
+                && rem >= 3
+                && (g.macro_pass_num == 0 || champ_changed || !has_active_unspent)
+            {
+                top.map(|t| {
+                    let is_opt = match niche_mode.as_str() {
+                        "opt" => true,
+                        "app" => false,
+                        _ => g.detected_opt_mode,
+                    };
+                    (t.ant_id, PathBuf::from(t.artifacts_dir), g.experiments.clone(), is_opt)
+                })
+            } else {
+                None
+            }
+        };
+        if let Some((top_id, top_dir, exp_snap, is_opt)) = macro_req {
+            let pnum = {
+                let mut g = state.lock().await;
+                g.macro_pass_num += 1;
+                g.macro_pass_num
+            };
+            let wave_budget = rem.min(macro_every.max(eff_conc));
+            let (new_tasks, prof_md, mtoks) = run_macro_profiler(
+                pnum,
+                &raiser_llm,
+                &inputs_dir,
+                &top_dir,
+                &batch_dir.join(format!("macro-profiler-{:02}", pnum)),
+                &micro_checks_dir,
+                &config,
+                &teaching,
+                &exp_snap,
+                wave_budget,
+                is_opt,
+                &anchor,
+                quiet,
+            )
+            .await;
+            let mut g = state.lock().await;
+            g.total_tokens += mtoks;
+            g.last_profiled_ant_id = Some(top_id);
+            if !prof_md.is_empty() {
+                g.latest_profile = prof_md;
+                let _ = fs::write(batch_dir.join("profile.md"), &g.latest_profile);
+            }
+            if !new_tasks.is_empty() {
+                if !quiet {
+                    let slugs: Vec<String> = new_tasks
+                        .iter()
+                        .map(|t| {
+                            let sh = t
+                                .time_share_pct
+                                .map(|p| format!(":{:.0}%", p))
+                                .unwrap_or_default();
+                            format!("{}{}({})", t.slug, sh, t.allocated_ants)
+                        })
+                        .collect();
+                    eprintln!(
+                        "[macro-profiler-{}] decomposed wave ({} ants) -> {}",
+                        pnum,
+                        wave_budget,
+                        slugs.join(", ")
+                    );
+                }
+                g.subtasks = new_tasks;
+                let _ = fs::write(
+                    batch_dir.join("subtasks.json"),
+                    serde_json::to_string_pretty(&g.subtasks).unwrap_or_default(),
+                );
+                write_experiments_md(&experiments_path, &g.experiments, &g.subtasks, &g.latest_profile);
+            }
+        }
+
+        // Step 3: Parallel Subtask / Exploration Wave
+        let rem = total_ants - next_idx + 1;
+        let mut jobs = Vec::new();
+        {
+            let mut g = state.lock().await;
+            let is_opt = match niche_mode.as_str() {
+                "opt" => true,
+                "app" => false,
+                _ => g.detected_opt_mode,
+            };
+            let lineages = if is_opt { OPT_LINEAGES } else { APP_LINEAGES };
+            let residents: Vec<ArchiveEntry> = g.archive.values().cloned().collect();
+            let active_sts = g
+                .subtasks
+                .iter()
+                .filter(|st| st.active && st.ants_spent < st.allocated_ants)
+                .count();
+            // Reserve 1 ant for Component Composer if near budget end with >= 2 active subtasks!
+            let wave_n = if active_sts >= 2 && rem >= 3 && rem <= eff_conc {
+                rem - 1
+            } else {
+                rem.min(eff_conc)
+            };
+            let checks = g.ratchet_checks.clone();
+            let crit = g.latest_critique.clone();
+            let prof = g.latest_profile.clone();
+            let nb = render_lab_notebook_prompt(&g.experiments, 2800);
+
+            for _ in 0..wave_n {
+                let idx = next_idx;
+                next_idx += 1;
+                let (lname, lguide) = lineages[(idx - 1) % lineages.len()];
+                if let Some(st) = pick_subtask(&mut g.subtasks) {
+                    let pa = best_resident(&g.archive)
+                        .unwrap_or_else(|| residents[(idx * 5) % residents.len()].clone());
+                    jobs.push(AntJob {
+                        idx,
+                        kind: "subtask",
+                        lineage_name: lname,
+                        lineage_guide: lguide,
+                        assigned_subtask: Some(st),
+                        compose_pair: None,
+                        parent_a: Some(pa),
+                        parent_b: None,
+                        active_checks: checks.clone(),
+                        critique: crit.clone(),
+                        profile_md: prof.clone(),
+                        notebook: nb.clone(),
+                    });
+                } else if residents.len() >= 2 && idx % 3 == 0 {
+                    let pa = best_resident(&g.archive)
+                        .unwrap_or_else(|| residents[(idx * 7) % residents.len()].clone());
+                    let pb = residents
+                        .iter()
+                        .find(|r| r.niche != pa.niche)
+                        .cloned()
+                        .unwrap_or_else(|| residents[(idx * 13 + 1) % residents.len()].clone());
+                    jobs.push(AntJob {
+                        idx,
+                        kind: "crossover",
+                        lineage_name: lname,
+                        lineage_guide: lguide,
+                        assigned_subtask: None,
+                        compose_pair: None,
+                        parent_a: Some(pa),
+                        parent_b: Some(pb),
+                        active_checks: checks.clone(),
+                        critique: crit.clone(),
+                        profile_md: prof.clone(),
+                        notebook: nb.clone(),
+                    });
+                } else {
+                    let pa = best_resident(&g.archive)
+                        .unwrap_or_else(|| residents[0].clone());
+                    let leap_l = if is_opt { OPT_LINEAGES[3] } else { APP_LINEAGES[3] };
+                    jobs.push(AntJob {
+                        idx,
+                        kind: "macro-leap",
+                        lineage_name: leap_l.0,
+                        lineage_guide: leap_l.1,
+                        assigned_subtask: None,
+                        compose_pair: None,
+                        parent_a: Some(pa),
+                        parent_b: None,
+                        active_checks: checks.clone(),
+                        critique: crit.clone(),
+                        profile_md: prof.clone(),
+                        notebook: nb.clone(),
+                    });
+                }
+            }
+        }
+        let handles: Vec<_> = jobs.into_iter().map(&spawn_job).collect();
+        for h in handles {
+            if let Ok(Some(bk)) = h.await {
+                sample_backend = bk;
+            }
+        }
+
+        // Step 4: Periodic Executable Bar-Raiser (between waves, when raiser_every > 0)
+        let raiser_req = {
+            let mut g = state.lock().await;
+            if raiser_every > 0 && g.accepted_count >= g.next_raiser_at {
+                best_resident(&g.archive).map(|top| {
+                    g.next_raiser_at = g.accepted_count + raiser_every;
+                    let shift_num = g.bar_raisers.len() + 1;
+                    let existing: Vec<String> = hard_check_names
+                        .iter()
+                        .cloned()
+                        .chain(
+                            g.ratchet_checks
+                                .iter()
+                                .filter_map(|p| p.file_name().and_then(|s| s.to_str()).map(String::from)),
+                        )
+                        .collect();
+                    (shift_num, PathBuf::from(top.artifacts_dir), existing)
+                })
+            } else {
+                None
+            }
+        };
+        if let Some((shift_num, top_dir, existing_names)) = raiser_req {
+            let br = run_bar_raiser(
+                shift_num,
+                &inputs_dir,
+                &top_dir,
+                &batch_dir.join(format!("bar-raiser-{:02}", shift_num)),
+                &ratchet_checks_dir,
+                &existing_names,
+                &raiser_llm,
+                &config,
+                &teaching,
+                &anchor,
+                18,
+                quiet,
+            )
+            .await;
+            let mut g = state.lock().await;
+            g.total_tokens += br.prompt_tokens + br.completion_tokens;
+            for cname in &br.accepted_checks {
+                let p = ratchet_checks_dir.join(cname);
+                if p.is_file() && !g.ratchet_checks.contains(&p) {
+                    g.ratchet_checks.push(p);
+                }
+            }
+            if !br.critique.is_empty() || !br.accepted_checks.is_empty() {
+                let mut blocks = Vec::new();
+                for name in &br.accepted_checks {
+                    if let Some(diag) = br.accepted_failures.get(name) {
+                        blocks.push(format!("### {}\n```\n{}\n```", name, diag));
+                    }
+                }
+                g.latest_critique = format!(
+                    "Bar-Raiser Shift {} ({}):\n{}\n\n{}",
+                    shift_num,
+                    br.tier,
+                    blocks.join("\n"),
+                    br.critique
+                );
+            }
+            g.bar_raisers.push(br);
         }
     }
 
