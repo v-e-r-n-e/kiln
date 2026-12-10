@@ -1035,4 +1035,90 @@ mod tests {
         assert!(merged.contains("return 10;") && merged.contains("return 20;"));
         let _ = fs::remove_dir_all(&td);
     }
+
+    #[test]
+    fn test_species_nursery_pareto_simplicity_and_paradigms() {
+        use crate::evolve::{
+            pareto_frontier, parse_paradigms_json, select_active_species, ArchiveEntry, Species,
+        };
+        use std::collections::HashSet;
+
+        let mk = |id: &str, score: f64, bytes: u64| ArchiveEntry {
+            niche: format!("opt:{}", id),
+            lineage: "opt".into(),
+            size_bucket: "compact".into(),
+            ant_id: id.into(),
+            generation: 1,
+            checks_passed: 1,
+            checks_total: 1,
+            score: Some(score),
+            check_time_s: 1.0,
+            artifact_bytes: bytes,
+            artifacts_dir: format!("/tmp/{}", id),
+            parent_a: None,
+            parent_b: None,
+        };
+
+        let a_fast_big = mk("ant-1", 1200.0, 12_000);
+        let b_simple_mid = mk("ant-2", 600.0, 1_500); // Pareto-undominated (much simpler!)
+        let c_dominated = mk("ant-3", 500.0, 8_000);  // Dominated by b_simple_mid (slower & larger!)
+        let front = pareto_frontier(&[a_fast_big.clone(), b_simple_mid.clone(), c_dominated.clone()]);
+        let ids: HashSet<String> = front.iter().map(|e| e.ant_id.clone()).collect();
+        assert!(ids.contains("ant-1"));
+        assert!(ids.contains("ant-2"));
+        assert!(!ids.contains("ant-3"), "slower+larger entry must be dominated");
+
+        let mut sp = vec![
+            Species {
+                id: "sp-01".into(),
+                name: "incumbent".into(),
+                paradigm_brief: "big C".into(),
+                thesis: "big C".into(),
+                champion: Some(a_fast_big),
+                subtasks: Vec::new(),
+                profile_md: String::new(),
+                last_profiled_ant_id: None,
+                composed_pairs: HashSet::new(),
+                nursery_waves_left: 0,
+                ants_spent: 6,
+                waves_without_gain: 1, // plateaued!
+                prev_wave_score: Some(1200.0),
+                velocity: 0.01,
+                distilled_ant_id: None,
+                retired: false,
+            },
+            Species {
+                id: "sp-02".into(),
+                name: "clean-room".into(),
+                paradigm_brief: "simple math".into(),
+                thesis: "simple math".into(),
+                champion: Some(b_simple_mid),
+                subtasks: Vec::new(),
+                profile_md: String::new(),
+                last_profiled_ant_id: None,
+                composed_pairs: HashSet::new(),
+                nursery_waves_left: 1, // protected nursery!
+                ants_spent: 1,
+                waves_without_gain: 0,
+                prev_wave_score: Some(600.0),
+                velocity: 0.0,
+                distilled_ant_id: None,
+                retired: false,
+            },
+        ];
+        // Protected nursery MUST win over mature incumbent!
+        assert_eq!(select_active_species(&sp, &ids), Some(1));
+        // Even after nursery finishes, Pareto-simpler non-stalled sp-02 beats plateaued sp-01!
+        sp[1].nursery_waves_left = 0;
+        assert_eq!(select_active_species(&sp, &ids), Some(1));
+
+        let parsed = parse_paradigms_json(
+            r#"```json
+            {"paradigms": [{"name": "spectral-fft", "brief": "Use Cole-Hopf FFT"}, {"name": "minimal", "brief": "20-line closed form"}]}
+            ```"#,
+            3,
+        );
+        assert_eq!(parsed.len(), 2);
+        assert_eq!(parsed[0].0, "spectral-fft");
+    }
 }
