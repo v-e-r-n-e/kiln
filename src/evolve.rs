@@ -648,11 +648,11 @@ async fn run_macro_profiler(
              - Current Champion (READ-ONLY): {}\n\
              - Your workspace (read-write): {}\n\n\
              {}\n\n\
-             You have {} bash turns (budget ~90s). Be FAST and EMPIRICAL:\n\
-             1. Spend turns 1-4 running a real profiling script via `bash` to MEASURE exact millisecond & % breakdowns of `$KILN_CHAMPION`.\n\
-             2. Write `{}/profile.md` (<=35 lines) summarizing the measured phase timings, bottleneck percentages, and theoretical speed floor.\n\
+             You have {} bash turns (budget ~180s). Be FAST and EMPIRICAL:\n\
+             1. Spend turns 1-3 running ONE concise profiling script via `bash` to MEASURE exact millisecond & % breakdowns of `$KILN_CHAMPION`.\n\
+             2. Immediately write `{}/profile.md` (<=35 lines) summarizing the measured phase timings, bottleneck percentages, and theoretical speed floor.\n\
              3. Optionally write fast (<3s) micro-benchmark scripts to `{}/micro_checks/<slug>.sh` (executable bash reading `$KILN_ARTIFACTS`, exiting 0, printing micro-timing for that single component).\n\
-             4. Write `{}/subtasks.json` allocating {} total ants across 2 to 4 ORTHOGONAL, NON-OVERLAPPING sub-tasks:\n\
+             4. Immediately write `{}/subtasks.json` allocating {} total ants across 2 to 4 ORTHOGONAL, NON-OVERLAPPING sub-tasks:\n\
                 {{\"subtasks\": [{{\"slug\": \"short-slug\", \"title\": \"Short Title\", \"target_symbol\": \"file.py:fn_or_kernel\", \"time_share_pct\": 62.0, \"directive\": \"Concrete measured bottleneck & surgical technique\", \"ants\": 3}}]}}\n\
              DO NOT propose ideas that already failed in EXPERIMENTS.md. Stop calling tools once `profile.md` and `subtasks.json` exist.",
             sb.inputs_path, champ_vis, sb.work_path, mode_guide, max_turns, sb.work_path, sb.work_path, sb.work_path, subtask_budget
@@ -670,7 +670,7 @@ async fn run_macro_profiler(
         let tools = bash_tool_schema();
 
         for turn in 1..=max_turns {
-            if start.elapsed().as_secs() >= 95 {
+            if start.elapsed().as_secs() >= 195 {
                 break;
             }
             let resp = llm.chat(&messages, Some(&tools), Some(0.2)).await?;
@@ -689,22 +689,24 @@ async fn run_macro_profiler(
                 } else {
                     let ex = sb.exec(&cmd, timeout_override.or(Some(35))).await;
                     format!(
-                        "{}\n[exit={} | {}s | turn={}/{}]",
+                        "{}\n[exit={} | {}s | turn={}/{} | wall={}s/195s]",
                         ex.output.trim_end(),
                         ex.exit_code,
                         ex.duration_s,
                         turn,
-                        max_turns
+                        max_turns,
+                        start.elapsed().as_secs()
                     )
                     .trim()
                     .to_string()
                 };
 
                 let has_st = work_dir.join("subtasks.json").is_file();
-                if turn >= max_turns.saturating_sub(3) && !has_st && turn < max_turns {
+                let wall_now = start.elapsed().as_secs();
+                if (turn >= max_turns.saturating_sub(3) || wall_now >= 95) && !has_st && turn < max_turns {
                     out_txt.push_str(&format!(
-                        "\n[kiln macro-profiler: ONLY {} TURNS LEFT and subtasks.json is missing! Write {}/profile.md and {}/subtasks.json NOW.]",
-                        max_turns - turn, sb.work_path, sb.work_path
+                        "\n[kiln macro-profiler: STOP PROFILING! Write {}/profile.md and {}/subtasks.json in your VERY NEXT tool call NOW ({}s elapsed / {} turns left).]",
+                        sb.work_path, sb.work_path, wall_now, max_turns - turn
                     ));
                 }
                 messages.push(json!({
@@ -716,6 +718,44 @@ async fn run_macro_profiler(
 
             if work_dir.join("subtasks.json").is_file() && work_dir.join("profile.md").is_file() {
                 break;
+            }
+        }
+
+        // Guaranteed synthesis fallback: if profiler ran out of turns/wall before writing subtasks.json,
+        // ask once with tools=None so measured profiling data is NEVER wasted!
+        if !work_dir.join("subtasks.json").is_file() {
+            messages.push(json!({
+                "role": "user",
+                "content": format!(
+                    "Time is up for bash profiling. Based ONLY on the measurements you just collected above, \
+                     reply ONLY with valid JSON matching:\n\
+                     {{\"profile_summary\": \"concise <=15-line markdown table of measured phase timings and % share\", \
+                       \"subtasks\": [{{\"slug\": \"short-slug\", \"title\": \"Short Title\", \"target_symbol\": \"file:fn\", \"time_share_pct\": 60.0, \"directive\": \"Concrete measured bottleneck & surgical optimization\", \"ants\": 3}}]}}\n\
+                     Allocate {} total ants across 2-4 orthogonal sub-tasks.",
+                    subtask_budget
+                )
+            }));
+            if let Ok(synth) = llm.chat(&messages, None, Some(0.2)).await {
+                total_toks += synth.total_tokens;
+                last_content = synth.content.clone();
+                // Extract profile_summary if profile.md wasn't written either
+                if !work_dir.join("profile.md").is_file() {
+                    let mut jt = synth.content.trim().to_string();
+                    if jt.contains("```") {
+                        for part in jt.split("```") {
+                            let s = part.trim().strip_prefix("json").unwrap_or(part.trim()).trim();
+                            if s.starts_with('{') && s.ends_with('}') {
+                                jt = s.to_string();
+                                break;
+                            }
+                        }
+                    }
+                    if let Ok(v) = serde_json::from_str::<Value>(&jt) {
+                        if let Some(ps) = v.get("profile_summary").and_then(|x| x.as_str()) {
+                            let _ = fs::write(work_dir.join("profile.md"), ps);
+                        }
+                    }
+                }
             }
         }
         Ok(())
