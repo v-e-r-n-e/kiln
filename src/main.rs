@@ -128,10 +128,10 @@ enum Commands {
         #[arg(long, default_value_t = 6)]
         max_epochs: usize,
         /// Max bash turns per epoch
-        #[arg(long, default_value_t = 24)]
+        #[arg(long, default_value_t = 48)]
         max_turns: usize,
-        /// Sawtooth context cap triggering fresh-epoch reset
-        #[arg(long, default_value_t = 20000)]
+        /// Sawtooth context cap triggering fresh-epoch reset (high default preserves KV cache; resets still fire on 3-strike tunneling)
+        #[arg(long, default_value_t = 128000)]
         max_epoch_tokens: u64,
         /// Hard cumulative token cap per challenger run
         #[arg(long, default_value_t = 500000)]
@@ -160,6 +160,9 @@ enum Commands {
         /// Path to mcp.json
         #[arg(long)]
         mcp_config: Option<PathBuf>,
+        /// Live-workspace mode: edit the host/container filesystem directly (do not require files in artifacts/)
+        #[arg(long)]
+        live_workspace: bool,
         /// Enable per-run prose Breaker pass inside each challenger
         #[arg(long)]
         breaker: bool,
@@ -464,6 +467,7 @@ async fn real_main() -> Result<ExitCode> {
                 max_epoch_tokens,
                 max_total_tokens: 800_000,
                 max_wall_s: if max_wall_s > 0 { Some(max_wall_s) } else { None },
+                live_workspace: false,
                 breaker: false,
                 max_breaker_rounds: 0,
                 sandbox: SandboxConfig {
@@ -505,6 +509,7 @@ async fn real_main() -> Result<ExitCode> {
                 anchor,
                 seed_abs.as_deref(),
                 max_batch_tokens,
+                promote_best,
                 quiet,
                 Some(teaching),
             )
@@ -565,6 +570,7 @@ async fn real_main() -> Result<ExitCode> {
             agents_file,
             skills_dirs,
             mcp_config,
+            live_workspace,
             breaker,
             no_judge,
             promote_best,
@@ -591,6 +597,7 @@ async fn real_main() -> Result<ExitCode> {
                 max_epoch_tokens,
                 max_total_tokens,
                 max_wall_s: if max_wall_s > 0 { Some(max_wall_s) } else { None },
+                live_workspace,
                 breaker,
                 max_breaker_rounds: 1,
                 sandbox: SandboxConfig {

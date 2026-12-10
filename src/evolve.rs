@@ -329,6 +329,7 @@ pub async fn run_evolve(
     anchor: String,
     seed_from: Option<&Path>,
     max_batch_tokens: u64,
+    promote_incremental: bool,
     quiet: bool,
     teaching: Option<TeachingBundle>,
 ) -> Result<EvolveSummary> {
@@ -443,6 +444,7 @@ pub async fn run_evolve(
         let gate = worker_gate.clone();
         let st_arc = state.clone();
         let inp = inputs_dir.clone();
+        let proj_art_root = project_dir.join("artifacts");
         let bdir = batch_dir.clone();
         let adir_root = archive_dir.clone();
         let rc_dir = ratchet_checks_dir.clone();
@@ -625,6 +627,13 @@ pub async fn run_evolve(
                                     parent_b: parent_b.as_ref().map(|p| p.ant_id.clone()),
                                 },
                             );
+                            if promote_incremental {
+                                if let Some(top) = best_resident(&g.archive) {
+                                    if top.ant_id == ant_id {
+                                        let _ = copy_tree_cow(&dst, &proj_art_root);
+                                    }
+                                }
+                            }
                             if !quiet {
                                 let sc = summary
                                     .score
@@ -763,6 +772,7 @@ pub async fn run_evolve(
                 epochs: 1,
                 turns: 0,
                 prompt_tokens: 0,
+                cached_tokens: 0,
                 completion_tokens: 0,
                 total_tokens: 0,
                 duration_s: e.check_time_s,

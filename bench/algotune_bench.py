@@ -307,11 +307,11 @@ Read-only copy also at `$KILN_INPUTS/reference.py`:
 
     agents_md = f"""# AGENTS.md — High-Performance AlgoTune Rules
 
-- **Available tools in PATH:** Python 3.12 with `numpy`, `scipy`, `numba`, `cython`, `networkx`, `scikit-learn`, PLUS native C/C++ compilers (`clang -O3 -march=native -shared -fPIC`, `g++`) via `ctypes` or `cython`!
+- **Available tools in PATH:** Python 3.12 with `numpy`, `scipy`, `numba`, `cython`, `networkx`, `scikit-learn`, PLUS native C/C++ compilers (`gcc -O3 -march=native -shared -fPIC`, `g++`, or `clang` if installed) via `ctypes` or `cython`!
 - **Workflow (FAST):**
   1. Immediately inspect `$KILN_INPUTS/reference.py` to spot the algorithmic bottleneck (Python loops, NetworkX overhead, direct vs FFT, generic LAPACK/SciPy wrappers, redundant allocations).
   2. Write a clean working `$KILN_ARTIFACTS/solver.py` early, run `bash "$KILN_INPUTS/checks/01_bench.sh"`, and measure `KILN_SCORE`.
-  3. Profile and iterate! Consider: better asymptotics, vectorization, Numba `@njit`, Cython, or compiling a tiny C shared library (`clang -O3 -ffast-math -shared -fPIC ... -o "$KILN_ARTIFACTS/_fast.so"`) loaded with `ctypes` relative to `Path(__file__).parent`!
+  3. Profile and iterate! Consider: better asymptotics, vectorization, Numba `@njit`, Cython, or compiling a tiny C shared library (`gcc -O3 -ffast-math -shared -fPIC ... -o "$KILN_ARTIFACTS/_fast.so"`) loaded with `ctypes` relative to `Path(__file__).parent`!
 - **Numba / Compiler cache inside sandbox:** Always use `NUMBA_CACHE_DIR="$TMPDIR/numba_cache"` (already set in check script). Never write outside `$KILN_WORK`, `$KILN_ARTIFACTS`, or `$TMPDIR`.
 - **Self-contained artifacts:** Anything `solver.py` imports or loads (like `_fast.so` or helper `.py` modules) MUST live inside `$KILN_ARTIFACTS/` and be loaded via `Path(__file__).resolve().parent`.
 - **Strict correctness & zero cheating:** Never hardcode outputs, memoize across calls by seed/input, or relax numerical accuracy past `is_solution()` tolerances.
@@ -432,12 +432,106 @@ def run_single_shot(task: dict[str, Any], proj_dir: Path, base_url: str, model: 
         return 0, 0, f"single-shot API error: {e}"
 
 
+def run_claude_code(
+    task: dict[str, Any],
+    proj_dir: Path,
+    base_url: str,
+    model: str,
+    max_wall_s: int,
+    env: dict[str, str],
+) -> tuple[int, int, float, str]:
+    """Run real `claude` CLI against Flare's native Anthropic /v1/messages endpoint."""
+    anthropic_base = base_url.rstrip("/")
+    if anthropic_base.endswith("/v1"):
+        anthropic_base = anthropic_base[:-3]
+    cc_env = env.copy()
+    cc_env["ANTHROPIC_BASE_URL"] = anthropic_base
+    cc_env["ANTHROPIC_API_KEY"] = "local"
+    cc_env["ANTHROPIC_MODEL"] = model
+    cc_env["ANTHROPIC_DEFAULT_SONNET_MODEL"] = model
+    cc_env["ANTHROPIC_DEFAULT_OPUS_MODEL"] = model
+    cc_env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = model
+    cc_env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+    cc_env["KILN_INPUTS"] = str((proj_dir / "inputs").resolve())
+    cc_env["KILN_WORK"] = str((proj_dir / "work").resolve())
+    cc_env["KILN_ARTIFACTS"] = str((proj_dir / "artifacts").resolve())
+    (proj_dir / "work").mkdir(parents=True, exist_ok=True)
+
+    spec_text = (proj_dir / "inputs" / "spec.md").read_text(encoding="utf-8")
+    agents_text = (proj_dir / "inputs" / "AGENTS.md").read_text(encoding="utf-8")
+    prompt = (
+        f"{spec_text}\n\n{agents_text}\n\n"
+        f"Environment paths:\n"
+        f"- KILN_INPUTS={cc_env['KILN_INPUTS']}\n"
+        f"- KILN_WORK={cc_env['KILN_WORK']}\n"
+        f"- KILN_ARTIFACTS={cc_env['KILN_ARTIFACTS']}\n"
+        f"Write your fastest verified solution to {cc_env['KILN_ARTIFACTS']}/solver.py "
+        f"(plus any compiled .so beside it) and verify with `bash {cc_env['KILN_INPUTS']}/checks/01_bench.sh`.\n"
+    )
+    cmd = [
+        "claude",
+        "--verbose",
+        "--output-format", "stream-json",
+        "--permission-mode", "bypassPermissions",
+        "--print",
+    ]
+    comp_tok = 0
+    tot_tok = 0
+    dev_score = 0.0
+    note = ""
+    log_path = proj_dir / "claude.jsonl"
+    try:
+        with log_path.open("w", encoding="utf-8") as lf:
+            subprocess.run(
+                cmd,
+                input=prompt,
+                stdout=lf,
+                stderr=subprocess.STDOUT,
+                text=True,
+                timeout=max_wall_s,
+                cwd=str(proj_dir / "work"),
+                env=cc_env,
+            )
+    except subprocess.TimeoutExpired:
+        note = f"claude-code timeout ({max_wall_s}s)"
+    except Exception as e:
+        note = f"claude-code error: {e}"
+
+    if log_path.is_file():
+        raw_log = log_path.read_text(encoding="utf-8", errors="replace")
+        for line in raw_log.splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                ev = json.loads(line)
+                if ev.get("type") == "result":
+                    u = ev.get("usage") or {}
+                    in_t = int(u.get("input_tokens") or 0) + int(u.get("cache_read_input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0)
+                    out_t = int(u.get("output_tokens") or 0)
+                    comp_tok = max(comp_tok, out_t)
+                    tot_tok = max(tot_tok, in_t + out_t)
+                elif ev.get("type") == "assistant":
+                    u = ((ev.get("message") or {}).get("usage")) or {}
+                    if u:
+                        out_t = int(u.get("output_tokens") or 0)
+                        in_t = int(u.get("input_tokens") or 0) + int(u.get("cache_read_input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0)
+                        comp_tok += out_t
+                        tot_tok += in_t + out_t
+            except Exception:
+                pass
+        for m in re.finditer(r"KILN_SCORE:\s*([0-9]+(?:\.[0-9]+)?)", raw_log):
+            dev_score = max(dev_score, float(m.group(1)))
+    return comp_tok, tot_tok, dev_score, note
+
+
 def run_one_task(
     task: dict[str, Any],
     out_root: Path,
     base_url: str,
     model: str,
     mode: str,
+    sandbox: str,
     exec_slots: int,
     max_wall_s: int,
     evolve_ants: int,
@@ -449,6 +543,10 @@ def run_one_task(
 
     env = os.environ.copy()
     env["PATH"] = f"{VENV_PYTHON.parent}:{env.get('PATH', '')}"
+    env["OMP_NUM_THREADS"] = "1"
+    env["OPENBLAS_NUM_THREADS"] = "1"
+    env["MKL_NUM_THREADS"] = "1"
+    env["VECLIB_MAXIMUM_THREADS"] = "1"
 
     t0 = time.monotonic()
     comp_tok = 0
@@ -458,10 +556,13 @@ def run_one_task(
 
     if mode == "single":
         comp_tok, tot_tok, extra_note = run_single_shot(task, proj_dir, base_url, model, max_wall_s)
+    elif mode == "claude-code":
+        comp_tok, tot_tok, dev_score, extra_note = run_claude_code(task, proj_dir, base_url, model, max_wall_s, env)
     else:
         if mode == "iso":
             cmd = [
                 "kiln", "run", str(proj_dir),
+                "--sandbox", sandbox,
                 "--base-url", base_url,
                 "-m", model,
                 "--rounds", "1",
@@ -484,6 +585,7 @@ def run_one_task(
         elif mode == "ratchet":
             cmd = [
                 "kiln", "run", str(proj_dir),
+                "--sandbox", sandbox,
                 "--base-url", base_url,
                 "-m", model,
                 "--rounds", "2",
@@ -506,23 +608,24 @@ def run_one_task(
         elif mode == "evolve":
             cmd = [
                 "kiln", "evolve", str(proj_dir),
+                "--sandbox", sandbox,
                 "--base-url", base_url,
                 "-m", model,
                 "--ants", str(evolve_ants),
                 "-j", str(evolve_conc),
                 "--exec-slots", str(exec_slots),
-                "--ant-turns", "8",
+                "--ant-turns", "12",
                 "--raiser-every", "0",
                 "--anchor", "C/SIMD + Numba + algorithmic HPC specialist",
-                "--max-epoch-tokens", "24000",
-                "--max-batch-tokens", "3500000",
+                "--max-epoch-tokens", "64000",
+                "--max-batch-tokens", "15000000",
                 "--max-wall-s", str(max_wall_s),
                 "--cmd-timeout", "45",
                 "--promote-best",
                 "--json",
                 "--quiet",
             ]
-            hard_timeout = (max_wall_s * max(2, math.ceil(evolve_ants / max(1, evolve_conc)))) + 300
+            hard_timeout = (max_wall_s * max(3, math.ceil(evolve_ants / max(1, evolve_conc)))) + 600
         else:
             raise ValueError(f"Unknown mode: {mode}")
 
@@ -581,7 +684,8 @@ def gmean(vals: list[float]) -> float:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="AlgoTune continuous-score benchmark for kiln on DS4.1 Flash")
-    ap.add_argument("--mode", choices=["single", "iso", "ratchet", "evolve"], default="evolve")
+    ap.add_argument("--mode", choices=["single", "iso", "ratchet", "evolve", "claude-code"], default="evolve")
+    ap.add_argument("--sandbox", default="auto")
     ap.add_argument("--base-url", default="http://llm-hub:8000/v1")
     ap.add_argument("--model", default="DeepSeek-V4.1-Flash")
     ap.add_argument("--parallel-tasks", type=int, default=4)
@@ -631,6 +735,7 @@ def main() -> int:
                 args.base_url,
                 args.model,
                 args.mode,
+                args.sandbox,
                 args.exec_slots,
                 args.max_wall_s,
                 args.evolve_ants,

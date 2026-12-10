@@ -16,7 +16,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::Semaphore;
 
-use crate::llm::{bash_tool_schema, LLMClient};
+use crate::llm::{bash_tool_schema, extract_bash_args, LLMClient};
 use crate::mcp::MCPProxy;
 use crate::runner::{
     collect_artifact_snapshot, discover_checks, read_bounded_file, run_single, RunConfig,
@@ -431,17 +431,11 @@ pub(crate) async fn run_bar_raiser(
             }
 
             for tc in &resp.tool_calls {
-                let cmd = tc
-                    .arguments
-                    .get("command")
-                    .and_then(|v| v.as_str())
-                    .unwrap_or("")
-                    .trim()
-                    .to_string();
+                let (cmd, timeout_override) = extract_bash_args(&tc.arguments);
                 let mut out_txt = if cmd.is_empty() {
-                    "[error: empty command]".to_string()
+                    "[error: empty script]".to_string()
                 } else {
-                    let ex = sb.exec(&cmd, None).await;
+                    let ex = sb.exec(&cmd, timeout_override).await;
                     format!(
                         "{}\n[exit={} | {}s | cwd={}]",
                         ex.output.trim_end(),
@@ -1071,7 +1065,7 @@ pub async fn run_ratchet(
                 .collect();
             let short_id = r.run_id.split('/').next_back().unwrap_or(&r.run_id);
             let art_dir = round_dir.join(short_id).join("artifacts");
-            let has_arts = !r.artifact_files.is_empty();
+            let has_arts = config.live_workspace || !r.artifact_files.is_empty();
             let hard_ok = hard_check_names.is_subset(&passed_names);
             let no_regress = locked_checks.is_subset(&passed_names);
             if has_arts && hard_ok && no_regress {

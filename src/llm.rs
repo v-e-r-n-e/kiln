@@ -24,6 +24,7 @@ pub struct LLMResponse {
     pub content: String,
     pub tool_calls: Vec<ToolCall>,
     pub prompt_tokens: u64,
+    pub cached_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
     pub raw_message: Value,
@@ -259,6 +260,14 @@ pub fn parse_response(raw: &Value, messages: &[Value]) -> Result<LLMResponse> {
         .and_then(|u| u.get("prompt_tokens"))
         .and_then(|v| v.as_u64())
         .unwrap_or(0);
+    let cached_tokens = usage
+        .and_then(|u| {
+            u.get("prompt_tokens_details")
+                .and_then(|d| d.get("cached_tokens"))
+                .and_then(|v| v.as_u64())
+                .or_else(|| u.get("cache_read_input_tokens").and_then(|v| v.as_u64()))
+        })
+        .unwrap_or(0);
     let mut completion_tokens = usage
         .and_then(|u| u.get("completion_tokens"))
         .and_then(|v| v.as_u64())
@@ -277,11 +286,17 @@ pub fn parse_response(raw: &Value, messages: &[Value]) -> Result<LLMResponse> {
         total_tokens = prompt_tokens + completion_tokens;
     }
 
-    // Keep assistant message clean (strip reasoning_content to prevent context bloat).
+    // Preserve reasoning_content (interleaved thinking) across tool-call turns so reasoning models
+    // (DeepSeek-V3.2/V4.1, etc.) retain working derivations AND preserve server KV-cache prefixes.
     let mut clean_msg = json!({
         "role": "assistant",
         "content": if content.is_empty() { Value::Null } else { Value::String(content.clone()) },
     });
+    if let Some(rc) = msg.get("reasoning_content").and_then(|v| v.as_str()) {
+        if !rc.is_empty() {
+            clean_msg["reasoning_content"] = Value::String(rc.to_string());
+        }
+    }
     if let Some(tcs) = msg.get("tool_calls") {
         if tcs.as_array().map(|a| !a.is_empty()).unwrap_or(false) {
             clean_msg["tool_calls"] = tcs.clone();
@@ -292,10 +307,28 @@ pub fn parse_response(raw: &Value, messages: &[Value]) -> Result<LLMResponse> {
         content,
         tool_calls,
         prompt_tokens,
+        cached_tokens,
         completion_tokens,
         total_tokens,
         raw_message: clean_msg,
     })
+}
+
+/// Extract `(script, optional_timeout_sec)` from a `bash` tool call's arguments.
+/// Accepts primary `script` as well as legacy `command` for compatibility.
+pub fn extract_bash_args(args: &Value) -> (String, Option<u64>) {
+    let script = args
+        .get("script")
+        .or_else(|| args.get("command"))
+        .and_then(|v| v.as_str())
+        .unwrap_or("")
+        .trim()
+        .to_string();
+    let timeout_sec = args
+        .get("timeout_sec")
+        .and_then(|v| v.as_u64().or_else(|| v.as_f64().map(|f| f.round() as u64)))
+        .map(|t| t.clamp(1, 600));
+    (script, timeout_sec)
 }
 
 pub fn bash_tool_schema() -> Value {
@@ -303,16 +336,20 @@ pub fn bash_tool_schema() -> Value {
         "type": "function",
         "function": {
             "name": "bash",
-            "description": "Execute a bash command inside the isolated sandbox. Working directory persists between calls. Output is bounded; large outputs are spilled to a log file you can inspect with rg/sed/head/tail.",
+            "description": "Execute a multi-line bash script (or command) inside the sandbox. Prefer batching related inspections, edits, builds, and checks into a cohesive script rather than many tiny one-liners. Working directory persists between calls; large outputs spill to a log file inspectable with rg/sed/head/tail.",
             "parameters": {
                 "type": "object",
                 "properties": {
-                    "command": {
+                    "script": {
                         "type": "string",
-                        "description": "The bash command or script to execute."
+                        "description": "The bash script (multi-line supported, including python/node heredocs) to execute."
+                    },
+                    "timeout_sec": {
+                        "type": "integer",
+                        "description": "Optional per-call timeout in seconds (1-600). Increase for long builds/benchmarks; omit for default."
                     }
                 },
-                "required": ["command"]
+                "required": ["script"]
             }
         }
     }])

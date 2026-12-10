@@ -12,7 +12,7 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::llm::{bash_tool_schema, LLMClient};
+use crate::llm::{bash_tool_schema, extract_bash_args, LLMClient};
 use crate::mcp::MCPProxy;
 use crate::sandbox::{copy_tree_cow, ExecResult, Sandbox, SandboxConfig};
 use crate::teach::{load_teaching_bundle, TeachingBundle};
@@ -53,6 +53,7 @@ pub struct RunConfig {
     pub max_epoch_tokens: u64,
     pub max_total_tokens: u64,
     pub max_wall_s: Option<u64>,
+    pub live_workspace: bool,
     pub breaker: bool,
     pub max_breaker_rounds: usize,
     pub sandbox: SandboxConfig,
@@ -67,6 +68,8 @@ pub struct RunSummary {
     pub epochs: usize,
     pub turns: usize,
     pub prompt_tokens: u64,
+    #[serde(default)]
+    pub cached_tokens: u64,
     pub completion_tokens: u64,
     pub total_tokens: u64,
     pub duration_s: f64,
@@ -304,18 +307,30 @@ pub fn collect_artifact_snapshot(artifacts_dir: &Path, max_total_chars: usize) -
     chunks.join("\n\n")
 }
 
-fn build_system_prompt(sb: &Sandbox) -> String {
-    format!(
-        "You are an autonomous worker inside an isolated OS sandbox. There is no human to chat with.\n\
-         - Inputs (READ-ONLY): {}\n\
-         - Workspace (read-write): {}\n\
-         - Deliverables (read-write): {}\n\n\
-         Goal: satisfy {}/spec.md and pass all executable checks in {}/checks (and ratchet_checks if present). \
-         Place final deliverables in {}.\n\
-         Use the `bash` tool for all actions. Keep outputs focused (rg, sed, head, tail, pytest -q). \
-         Stop calling tools only when deliverables are complete and verified.",
-        sb.inputs_path, sb.work_path, sb.artifacts_path, sb.inputs_path, sb.inputs_path, sb.artifacts_path
-    )
+fn build_system_prompt(sb: &Sandbox, live_workspace: bool) -> String {
+    if live_workspace {
+        format!(
+            "You are an autonomous software/systems engineer inside a live Linux container. There is no human to chat with.\n\
+             - Task spec (READ-ONLY): {}/spec.md\n\
+             - Scratch space: {}\n\n\
+             Goal: satisfy {}/spec.md directly inside the live container filesystem (e.g. /app or the paths named in the task). \
+             Use the `bash` tool for all actions. Compile scratch binaries/tests in /tmp so you never leave untracked debris in the task directory. \
+             Verify every requirement thoroughly, then stop calling tools immediately when complete.",
+            sb.inputs_path, sb.work_path, sb.inputs_path
+        )
+    } else {
+        format!(
+            "You are an autonomous worker inside an isolated OS sandbox. There is no human to chat with.\n\
+             - Inputs (READ-ONLY): {}\n\
+             - Workspace (read-write): {}\n\
+             - Deliverables (read-write): {}\n\n\
+             Goal: satisfy {}/spec.md and pass all executable checks in {}/checks (and ratchet_checks if present). \
+             Place final deliverables in {}.\n\
+             Use the `bash` tool for all actions. Keep outputs focused (rg, sed, head, tail, pytest -q). \
+             Stop calling tools only when deliverables are complete and verified.",
+            sb.inputs_path, sb.work_path, sb.artifacts_path, sb.inputs_path, sb.inputs_path, sb.artifacts_path
+        )
+    }
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -600,6 +615,7 @@ pub async fn run_single_with_ref(
         epochs: 0,
         turns: 0,
         prompt_tokens: 0,
+        cached_tokens: 0,
         completion_tokens: 0,
         total_tokens: 0,
         duration_s: 0.0,
@@ -654,7 +670,7 @@ pub async fn run_single_with_ref(
     let run_res: anyhow::Result<()> = async {
         sb.start().await?;
         emit(&format!("started (sandbox={}, model={})", sb.backend, llm.model));
-        let sys_prompt = build_system_prompt(&sb);
+        let sys_prompt = build_system_prompt(&sb, config.live_workspace);
 
         for epoch in 1..=config.max_epochs {
             let wall_expired = config
@@ -708,6 +724,7 @@ pub async fn run_single_with_ref(
                 let resp = llm.chat(&messages, Some(&tools), None).await?;
                 summary.turns += 1;
                 summary.prompt_tokens += resp.prompt_tokens;
+                summary.cached_tokens += resp.cached_tokens;
                 summary.completion_tokens += resp.completion_tokens;
                 summary.total_tokens += resp.total_tokens;
                 // Measure actual conversation context size (prompt_tokens), NOT ephemeral reasoning completion_tokens
@@ -732,28 +749,22 @@ pub async fn run_single_with_ref(
                 }
 
                 for tc in &resp.tool_calls {
-                    let cmd = tc
-                        .arguments
-                        .get("command")
-                        .and_then(|v| v.as_str())
-                        .unwrap_or("")
-                        .trim()
-                        .to_string();
+                    let (cmd, timeout_override) = extract_bash_args(&tc.arguments);
                     let res = if cmd.is_empty() {
                         ExecResult {
                             command: String::new(),
                             exit_code: 2,
-                            output: "[error: empty command]".to_string(),
+                            output: "[error: empty script]".to_string(),
                             truncated: false,
                             total_lines: 1,
-                            total_bytes: 21,
+                            total_bytes: 20,
                             spill_path: String::new(),
                             cwd: sb.work_path.clone(),
                             duration_s: 0.0,
                             timed_out: false,
                         }
                     } else {
-                        let r = sb.exec(&cmd, None).await;
+                        let r = sb.exec(&cmd, timeout_override).await;
                         let one_line: String = cmd.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(110).collect();
                         cmd_history.push(format!("$ {}  # exit {}", one_line, r.exit_code));
                         r
@@ -774,15 +785,33 @@ pub async fn run_single_with_ref(
                         repeated_err_count = 0;
                     }
 
-                    let mut tool_out = format!(
-                        "{}\n[exit={} | {}s | cwd={}]",
-                        res.output.trim_end(),
+                    // Freehand-style live runtime meter so the model self-paces its context, tokens, and wall budget
+                    let elapsed_s = start.elapsed().as_secs();
+                    let cache_pct = if resp.prompt_tokens > 0 {
+                        (resp.cached_tokens.min(resp.prompt_tokens) * 100) / resp.prompt_tokens
+                    } else {
+                        0
+                    };
+                    let wall_str = match config.max_wall_s {
+                        Some(lim) => format!("wall={}s/{}s", elapsed_s, lim),
+                        None => format!("wall={}s", elapsed_s),
+                    };
+                    let meter = format!(
+                        "[exit={} | {}s | cwd={} | turn={}/{} | ctx={:.1}k/{:.0}k ({}% cached) | out={:.1}k | {}]",
                         res.exit_code,
                         res.duration_s,
-                        res.cwd
-                    )
-                    .trim()
-                    .to_string();
+                        res.cwd,
+                        turn,
+                        config.max_turns_per_epoch,
+                        epoch_ctx_tokens as f64 / 1000.0,
+                        config.max_epoch_tokens as f64 / 1000.0,
+                        cache_pct,
+                        summary.completion_tokens as f64 / 1000.0,
+                        wall_str,
+                    );
+                    let mut tool_out = format!("{}\n{}", res.output.trim_end(), meter)
+                        .trim()
+                        .to_string();
 
                     if !soft_nudged && epoch_ctx_tokens >= soft_limit {
                         soft_nudged = true;
@@ -792,14 +821,20 @@ pub async fn run_single_with_ref(
                     }
 
                     if let Some(wall_lim) = config.max_wall_s {
-                        let elapsed = start.elapsed().as_secs();
-                        let warn_at = (wall_lim * 7) / 10;
-                        if elapsed >= warn_at {
-                            let rem = wall_lim.saturating_sub(elapsed);
-                            tool_out.push_str(&format!(
-                                "\n[kiln: DEADLINE WARNING — {}s remaining! IMMEDIATELY write your best working deliverable to {} now, verify checks pass, and stop calling tools.]",
-                                rem, sb.artifacts_path
-                            ));
+                        let warn_at = (wall_lim * 75) / 100;
+                        if elapsed_s >= warn_at {
+                            let rem = wall_lim.saturating_sub(elapsed_s);
+                            if config.live_workspace {
+                                tool_out.push_str(&format!(
+                                    "\n[kiln: DEADLINE WARNING — {}s remaining! IMMEDIATELY finalize and verify your live changes, then stop calling tools.]",
+                                    rem
+                                ));
+                            } else {
+                                tool_out.push_str(&format!(
+                                    "\n[kiln: DEADLINE WARNING — {}s remaining! IMMEDIATELY write your best working deliverable to {} now, verify checks pass, and stop calling tools.]",
+                                    rem, sb.artifacts_path
+                                ));
+                            }
                         }
                     }
 
@@ -820,11 +855,12 @@ pub async fn run_single_with_ref(
                             "total_lines": res.total_lines,
                             "spill_path": res.spill_path,
                             "epoch_tokens": epoch_ctx_tokens,
+                            "cached_tokens": resp.cached_tokens,
                         })
                         .to_string(),
                     );
 
-                    if repeated_err_count >= 3 || consecutive_failures >= 5 {
+                    if repeated_err_count >= 3 || consecutive_failures >= 8 {
                         tunneling_reset = true;
                         let tail: String = res
                             .output
@@ -904,7 +940,7 @@ pub async fn run_single_with_ref(
 
                 summary.checks_total = check_results.len();
                 summary.checks_passed = check_results.iter().filter(|c| c.passed).count();
-                let artifacts_nonempty = !art_files.is_empty();
+                let artifacts_nonempty = config.live_workspace || !art_files.is_empty();
                 let checks_ok = check_results.iter().all(|c| c.passed) && artifacts_nonempty;
                 summary.all_checks_passed = checks_ok;
                 summary.score = if checks_ok {
