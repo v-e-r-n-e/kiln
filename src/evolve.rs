@@ -37,6 +37,7 @@ use crate::runner::{
 };
 use crate::sandbox::{copy_tree_cow, Sandbox};
 use crate::teach::{load_teaching_bundle, TeachingBundle};
+use crate::tools::{is_ignored_dir_name, three_way_merge};
 
 const APP_LINEAGES: &[(&str, &str)] = &[
     (
@@ -101,6 +102,8 @@ pub struct SubTask {
     #[serde(default)]
     pub target_symbol: String,
     #[serde(default)]
+    pub owned_paths: Vec<String>,
+    #[serde(default)]
     pub time_share_pct: Option<f64>,
     pub directive: String,
     pub allocated_ants: usize,
@@ -116,6 +119,8 @@ pub struct SubTask {
     pub best_ant_id: Option<String>,
     #[serde(default)]
     pub best_artifacts_dir: Option<String>,
+    #[serde(default)]
+    pub base_artifacts_dir: Option<String>,
     #[serde(default)]
     pub micro_check: Option<String>,
     #[serde(default = "default_true")]
@@ -219,7 +224,7 @@ pub fn dir_source_bytes(dir: &Path) -> u64 {
             for e in rd.flatten() {
                 let p = e.path();
                 let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
-                if fname == ".git" || fname == "__pycache__" || fname == ".kiln" {
+                if is_ignored_dir_name(fname) {
                     continue;
                 }
                 if p.is_dir() {
@@ -530,6 +535,16 @@ pub fn parse_subtasks_json(raw: &str, subtask_budget: usize, micro_checks_dir: &
                 .unwrap_or("")
                 .trim()
                 .to_string();
+            let owned_paths: Vec<String> = item
+                .get("owned_paths")
+                .and_then(|v| v.as_array())
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(|x| x.as_str().map(|s| s.trim().to_string()))
+                        .filter(|s| !s.is_empty())
+                        .collect()
+                })
+                .unwrap_or_default();
             let time_share_pct = item
                 .get("time_share_pct")
                 .and_then(|v| v.as_f64())
@@ -559,6 +574,7 @@ pub fn parse_subtasks_json(raw: &str, subtask_budget: usize, micro_checks_dir: &
                     slug,
                     title,
                     target_symbol,
+                    owned_paths,
                     time_share_pct,
                     directive,
                     allocated_ants: ants,
@@ -568,6 +584,7 @@ pub fn parse_subtasks_json(raw: &str, subtask_budget: usize, micro_checks_dir: &
                     best_score: None,
                     best_ant_id: None,
                     best_artifacts_dir: None,
+                    base_artifacts_dir: None,
                     micro_check,
                     active: true,
                 });
@@ -635,7 +652,7 @@ async fn run_macro_profiler(
         let mode_guide = if is_opt_mode {
             "Measure exact phase timings (e.g., input parsing/marshaling vs core algorithm vs output conversion) via Python `time.perf_counter()` / `cProfile` / `gcc` timing against `$KILN_CHAMPION`. Identify the exact % of total runtime in each phase, then decompose into 2-4 ORTHOGONAL bottlenecks so parallel micro-ants can optimize each component independently and a Composer can multiply their speedups!"
         } else {
-            "Inspect and exercise `$KILN_CHAMPION` via bash, measure/diagnose the top 2-4 orthogonal defects or architectural subsystems, and decompose them into clean independent sub-tasks."
+            "Inspect, build, and test `$KILN_CHAMPION` via bash, diagnose the top 2-3 orthogonal defects, missing features, or architectural subsystems across the codebase, and decompose them into DISJOINT-FILE sub-tasks (set `owned_paths` to non-overlapping files/dirs per sub-task so 3-way git merge composes them cleanly with zero conflicts!)."
         };
         let anchor_hint = if anchor.is_empty() {
             String::new()
@@ -654,7 +671,7 @@ async fn run_macro_profiler(
              2. Immediately write `{}/profile.md` (<=35 lines) summarizing the measured phase timings, bottleneck percentages, and theoretical speed floor.\n\
              3. Optionally write fast (<3s) micro-benchmark scripts to `{}/micro_checks/<slug>.sh` (executable bash reading `$KILN_ARTIFACTS`, exiting 0, printing micro-timing for that single component; filename MUST match `slug` exactly).\n\
              4. Immediately write `{}/subtasks.json` using `python3 -c 'import json; ...'` (so it is 100% valid JSON!) allocating {} wave ants across 2 to 3 ORTHOGONAL, NON-OVERLAPPING sub-tasks (sum of `ants` == {}):\n\
-                {{\"subtasks\": [{{\"slug\": \"short-slug\", \"title\": \"Short Title\", \"target_symbol\": \"file.py:fn_or_kernel\", \"time_share_pct\": 62.0, \"directive\": \"Concrete measured bottleneck, exact compile flags / prototype verified in bash, and surgical technique\", \"ants\": 2}}]}}\n\
+                {{\"subtasks\": [{{\"slug\": \"short-slug\", \"title\": \"Short Title\", \"target_symbol\": \"file.py:fn_or_kernel\", \"owned_paths\": [\"src/module.ts\"], \"time_share_pct\": 62.0, \"directive\": \"Concrete measured bottleneck, exact compile flags / prototype verified in bash, and surgical technique\", \"ants\": 2}}]}}\n\
              DO NOT propose ideas that already failed in EXPERIMENTS.md. Stop calling tools once `profile.md` and valid `subtasks.json` exist.",
             sb.inputs_path, champ_vis, sb.work_path, mode_guide, max_turns, sb.work_path, sb.work_path, sb.work_path, subtask_budget, subtask_budget
         );
@@ -1206,6 +1223,8 @@ pub async fn run_evolve(
         compose_pair: Option<(SubTask, SubTask)>,
         parent_a: Option<ArchiveEntry>,
         parent_b: Option<ArchiveEntry>,
+        seed_override: Option<PathBuf>,
+        merge_note: String,
         active_checks: Vec<PathBuf>,
         critique: String,
         profile_md: String,
@@ -1243,12 +1262,15 @@ pub async fn run_evolve(
             let compose_pair = job.compose_pair;
             let parent_a = job.parent_a;
             let parent_b = job.parent_b;
+            let seed_override = job.seed_override;
+            let merge_note = job.merge_note;
             let active_checks = job.active_checks;
             let critique = job.critique;
             let profile_md = job.profile_md;
             let notebook = job.notebook;
 
-            let seed_art_dir = parent_a.as_ref().map(|p| PathBuf::from(&p.artifacts_dir));
+            let seed_art_dir = seed_override
+                .or_else(|| parent_a.as_ref().map(|p| PathBuf::from(&p.artifacts_dir)));
             let ref_champ_dir = parent_b.as_ref().map(|p| PathBuf::from(&p.artifacts_dir));
             let profile_block = if profile_md.trim().is_empty() {
                 String::new()
@@ -1278,9 +1300,10 @@ pub async fn run_evolve(
                          - Component B (`{}`, target=`{}`, {}, score={:.3}) is mounted READ-ONLY at `$KILN_CHAMPION`.\n\
                          Component B symbol map:\n{}\n\n\
                          ## YOUR MISSION\n\
-                         Both Component A and Component B independently sped up DIFFERENT bottlenecks! \
-                         Inspect `$KILN_CHAMPION`, cleanly graft Component B's optimization of `{}` onto Component A in `$KILN_ARTIFACTS` \
-                         so BOTH speedups apply simultaneously (`KILN_SCORE` should strictly beat BOTH {:.3} and {:.3}!). \
+                         Both Component A and Component B independently improved DIFFERENT subsystems/bottlenecks! \
+                         {}\
+                         Inspect `$KILN_CHAMPION`, ensure BOTH Component A and Component B's improvements to `{}` apply simultaneously in `$KILN_ARTIFACTS` \
+                         (strictly beating BOTH {:.3} and {:.3} if scored, and passing all checks!). \
                          Verify all checks pass before stopping.{}{}{}{}",
                         ant_id,
                         st_a.slug,
@@ -1292,6 +1315,7 @@ pub async fn run_evolve(
                         pb.ant_id,
                         st_b.best_score.unwrap_or(0.0),
                         pb_skel,
+                        merge_note,
                         st_b.target_symbol,
                         st_a.best_score.unwrap_or(0.0),
                         st_b.best_score.unwrap_or(0.0),
@@ -1332,11 +1356,19 @@ pub async fn run_evolve(
                         .as_deref()
                         .map(|p| format!("\nFast component micro-benchmark available at `{}` (run `bash {}` for quick local iteration, then run full `$KILN_INPUTS/checks/` before stopping).", p, p))
                         .unwrap_or_default();
+                    let owned_hint = if st.owned_paths.is_empty() {
+                        String::new()
+                    } else {
+                        format!(
+                            "\nOwned file scope (keep edits focused here so 3-way merge composes cleanly): {}",
+                            st.owned_paths.join(", ")
+                        )
+                    };
                     format!(
                         "Ant {} (PROFILE-GUIDED SUB-TASK `{}` — {}{}, target=`{}`, budget {}/{}):\n\
                          Parent Champion ({}, niche={}, gen={}) is pre-loaded in `$KILN_ARTIFACTS`. {}\n\n\
                          ## YOUR ASSIGNED COMPONENT BOTTLENECK (Stay laser-focused here; keep other components intact)\n\
-                         {}{}\n\n\
+                         {}{}{}\n\n\
                          Verify all full checks pass before stopping.{}{}{}{}",
                         ant_id,
                         st.slug,
@@ -1350,6 +1382,7 @@ pub async fn run_evolve(
                         pa.generation,
                         score_hint,
                         st.directive,
+                        owned_hint,
                         mc_hint,
                         profile_block,
                         notebook,
@@ -1582,6 +1615,7 @@ pub async fn run_evolve(
                                 st.best_score = summary.score;
                                 st.best_ant_id = Some(ant_id.clone());
                                 st.best_artifacts_dir = Some(dst.display().to_string());
+                                st.base_artifacts_dir = parent_a.as_ref().map(|p| p.artifacts_dir.clone());
                             }
                         } else {
                             st.fail_streak += 1;
@@ -1673,6 +1707,8 @@ pub async fn run_evolve(
                         compose_pair: None,
                         parent_a: None,
                         parent_b: None,
+                        seed_override: None,
+                        merge_note: String::new(),
                         active_checks: checks.clone(),
                         critique: crit.clone(),
                         profile_md: prof.clone(),
@@ -1748,6 +1784,32 @@ pub async fn run_evolve(
                         parent_a: None,
                         parent_b: None,
                     });
+                let base_dir_str = st_a
+                    .base_artifacts_dir
+                    .as_deref()
+                    .or(st_b.base_artifacts_dir.as_deref());
+                let premerge_dir = batch_dir.join(format!("ant-{:04}", idx)).join("premerge");
+                let (seed_override, merge_note) = match three_way_merge(
+                    base_dir_str.map(Path::new),
+                    Path::new(&pa.artifacts_dir),
+                    Path::new(&pb.artifacts_dir),
+                    &premerge_dir,
+                ) {
+                    Ok(rep) => {
+                        let brief = rep.format_brief();
+                        if !quiet && (!rep.copied_disjoint.is_empty() || !rep.clean_merged.is_empty()) {
+                            eprintln!(
+                                "[evolve] 3-way pre-merge ant-{:04}: {} disjoint, {} git-merged, {} conflicts",
+                                idx,
+                                rep.copied_disjoint.len(),
+                                rep.clean_merged.len(),
+                                rep.conflicts.len()
+                            );
+                        }
+                        (Some(premerge_dir), brief)
+                    }
+                    Err(_) => (None, String::new()),
+                };
                 if !quiet {
                     eprintln!(
                         "[evolve] COMPOSING ant-{:04}: {} ({}) + {} ({})",
@@ -1763,6 +1825,8 @@ pub async fn run_evolve(
                     compose_pair: Some((st_a, st_b)),
                     parent_a: Some(pa),
                     parent_b: Some(pb),
+                    seed_override,
+                    merge_note,
                     active_checks: g.ratchet_checks.clone(),
                     critique: g.latest_critique.clone(),
                     profile_md: g.latest_profile.clone(),
@@ -1908,6 +1972,8 @@ pub async fn run_evolve(
                         compose_pair: None,
                         parent_a: Some(pa),
                         parent_b: None,
+                        seed_override: None,
+                        merge_note: String::new(),
                         active_checks: checks.clone(),
                         critique: crit.clone(),
                         profile_md: prof.clone(),
@@ -1930,6 +1996,8 @@ pub async fn run_evolve(
                         compose_pair: None,
                         parent_a: Some(pa),
                         parent_b: Some(pb),
+                        seed_override: None,
+                        merge_note: String::new(),
                         active_checks: checks.clone(),
                         critique: crit.clone(),
                         profile_md: prof.clone(),
@@ -1948,6 +2016,8 @@ pub async fn run_evolve(
                         compose_pair: None,
                         parent_a: Some(pa),
                         parent_b: None,
+                        seed_override: None,
+                        merge_note: String::new(),
                         active_checks: checks.clone(),
                         critique: crit.clone(),
                         profile_md: prof.clone(),

@@ -7,6 +7,7 @@ mod ratchet;
 mod runner;
 mod sandbox;
 mod teach;
+mod tools;
 
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
@@ -863,6 +864,7 @@ mod tests {
                 slug: "dead-end".into(),
                 title: "Dead".into(),
                 target_symbol: "threads".into(),
+                owned_paths: Vec::new(),
                 time_share_pct: Some(10.0),
                 directive: "try threads".into(),
                 allocated_ants: 4,
@@ -872,6 +874,7 @@ mod tests {
                 best_score: None,
                 best_ant_id: None,
                 best_artifacts_dir: None,
+                base_artifacts_dir: None,
                 micro_check: None,
                 active: true,
             },
@@ -879,6 +882,7 @@ mod tests {
                 slug: "winner-a".into(),
                 title: "Kernel".into(),
                 target_symbol: "bfs_kernel".into(),
+                owned_paths: Vec::new(),
                 time_share_pct: Some(55.0),
                 directive: "bit-parallel C".into(),
                 allocated_ants: 4,
@@ -888,6 +892,7 @@ mod tests {
                 best_score: Some(180.0),
                 best_ant_id: Some("ant-0005".into()),
                 best_artifacts_dir: Some("/tmp/a".into()),
+                base_artifacts_dir: None,
                 micro_check: None,
                 active: true,
             },
@@ -895,6 +900,7 @@ mod tests {
                 slug: "winner-b".into(),
                 title: "Marshaling".into(),
                 target_symbol: "parse_edges".into(),
+                owned_paths: Vec::new(),
                 time_share_pct: Some(35.0),
                 directive: "zero-copy CSR".into(),
                 allocated_ants: 4,
@@ -904,6 +910,7 @@ mod tests {
                 best_score: Some(140.0),
                 best_ant_id: Some("ant-0006".into()),
                 best_artifacts_dir: Some("/tmp/b".into()),
+                base_artifacts_dir: None,
                 micro_check: None,
                 active: true,
             },
@@ -937,6 +944,95 @@ mod tests {
         let parsed = parse_subtasks_json(valid, 4, &td);
         assert_eq!(parsed.len(), 1);
         assert!(parsed[0].micro_check.as_deref().unwrap_or("").ends_with("marshal_c_lists.sh"));
+        let _ = fs::remove_dir_all(&td);
+    }
+
+    #[tokio::test]
+    async fn test_surgical_read_edit_and_js_codemode() {
+        use crate::tools::{exec_edit_file, exec_js_eval, exec_read_file};
+        let td = std::env::temp_dir().join(format!("kiln-v06-tools-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&td);
+        let inp = td.join("inputs");
+        let work = td.join("work");
+        let arts = td.join("artifacts");
+        fs::create_dir_all(&inp).unwrap();
+        fs::create_dir_all(&work).unwrap();
+        fs::create_dir_all(&arts).unwrap();
+        fs::write(inp.join("spec.md"), "readonly\n").unwrap();
+        fs::write(arts.join("app.ts"), "export const x = 1;\nexport const y = 2;\n").unwrap();
+
+        let cfg = SandboxConfig {
+            backend: "local".to_string(),
+            image: "python:3.12-slim".to_string(),
+            allow_network: false,
+            cmd_timeout_s: 30,
+            max_output_lines: 60,
+            max_output_chars: 4000,
+            cpus: 2,
+            memory: "2g".to_string(),
+            exec_slots: Arc::new(Semaphore::new(4)),
+        };
+        let mut sb = Sandbox::new(cfg, &inp, &work, &arts, Vec::new(), Vec::new(), None, None).unwrap();
+        sb.start().await.unwrap();
+
+        let r = exec_read_file(&serde_json::json!({"path": "$KILN_ARTIFACTS/app.ts"}), &sb, &work, &arts, &inp, None, false).await;
+        assert_eq!(r.exit_code, 0);
+        assert!(r.output.contains("1: export const x = 1;"));
+
+        let e_ro = exec_edit_file(&serde_json::json!({"path": "$KILN_INPUTS/spec.md", "target": "readonly", "replacement": "hacked"}), &sb, &work, &arts, &inp, None, false).await;
+        assert_ne!(e_ro.exit_code, 0, "edit_file must refuse read-only inputs/");
+
+        let e_ok = exec_edit_file(&serde_json::json!({"path": "$KILN_ARTIFACTS/app.ts", "target": "x = 1", "replacement": "x = 42"}), &sb, &work, &arts, &inp, None, false).await;
+        assert_eq!(e_ok.exit_code, 0);
+        assert!(fs::read_to_string(arts.join("app.ts")).unwrap().contains("x = 42"));
+
+        if crate::sandbox::which("node").is_some() {
+            let j = exec_js_eval(
+                &serde_json::json!({"code": "const hits = kiln.grep('x = 42', kiln.env.artifacts); kiln.edit('$KILN_ARTIFACTS/app.ts', 'y = 2', 'y = 99'); return {count: hits.length, files: kiln.files()};"}),
+                &sb,
+                &work,
+                1,
+            )
+            .await;
+            assert_eq!(j.exit_code, 0, "js_eval failed: {}", j.output);
+            assert!(j.output.contains("\"count\": 1"));
+            assert!(fs::read_to_string(arts.join("app.ts")).unwrap().contains("y = 99"));
+        }
+
+        sb.close().await;
+        let _ = fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn test_three_way_merge_disjoint_and_git_merge_file() {
+        use crate::tools::three_way_merge;
+        let td = std::env::temp_dir().join(format!("kiln-v06-merge-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&td);
+        let base = td.join("base");
+        let ours = td.join("ours");
+        let theirs = td.join("theirs");
+        let dst = td.join("dst");
+        for d in [&base, &ours, &theirs] {
+            fs::create_dir_all(d).unwrap();
+        }
+        // Common base
+        fs::write(base.join("shared.ts"), "fn a() { return 1; }\n\n\n\nfn b() { return 2; }\n").unwrap();
+        fs::write(base.join("audio.ts"), "export const vol = 0.5;\n").unwrap();
+        // Ours edits top of shared.ts
+        fs::write(ours.join("shared.ts"), "fn a() { return 10; }\n\n\n\nfn b() { return 2; }\n").unwrap();
+        fs::write(ours.join("audio.ts"), "export const vol = 0.5;\n").unwrap();
+        // Theirs edits bottom of shared.ts + edits disjoint audio.ts + adds new particles.ts
+        fs::write(theirs.join("shared.ts"), "fn a() { return 1; }\n\n\n\nfn b() { return 20; }\n").unwrap();
+        fs::write(theirs.join("audio.ts"), "export const vol = 0.9;\n").unwrap();
+        fs::write(theirs.join("particles.ts"), "export const emit = true;\n").unwrap();
+
+        let rep = three_way_merge(Some(&base), &ours, &theirs, &dst).unwrap();
+        assert!(rep.copied_disjoint.contains(&"audio.ts".to_string()));
+        assert!(rep.copied_disjoint.contains(&"particles.ts".to_string()));
+        assert!(rep.clean_merged.contains(&"shared.ts".to_string()));
+        assert!(rep.conflicts.is_empty());
+        let merged = fs::read_to_string(dst.join("shared.ts")).unwrap();
+        assert!(merged.contains("return 10;") && merged.contains("return 20;"));
         let _ = fs::remove_dir_all(&td);
     }
 }

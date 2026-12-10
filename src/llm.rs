@@ -51,7 +51,7 @@ impl LLMClient {
             .pool_max_idle_per_host(128)
             .tcp_keepalive(Duration::from_secs(30))
             .timeout(Duration::from_secs(180))
-            .user_agent("kiln/0.5.0")
+            .user_agent("kiln/0.6.0")
             .build()?;
         Ok(Self::with_http(http, model, base_url, api_key, temperature))
     }
@@ -353,4 +353,118 @@ pub fn bash_tool_schema() -> Value {
             }
         }
     }])
+}
+
+/// Full general-coding + Code Mode toolset (`kiln` v0.6):
+/// - `bash`: Freehand multi-line bash scripts
+/// - `read_file`: fast line-numbered bounded file read
+/// - `edit_file`: atomic exact-match surgical edit (single or multi-edit)
+/// - `js_eval`: Cloudflare Code Mode JS sandbox with global `kiln` SDK (`read`/`write`/`edit`/`files`/`grep`/`sh`/`check`/`mcp`)
+pub fn worker_tool_schemas() -> Value {
+    json!([
+        {
+            "type": "function",
+            "function": {
+                "name": "bash",
+                "description": "Execute a multi-line bash script inside the sandbox. Working directory persists; large outputs spill to a log file.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "script": {
+                            "type": "string",
+                            "description": "Multi-line bash script or command to execute."
+                        },
+                        "timeout_sec": {
+                            "type": "integer",
+                            "description": "Optional timeout in seconds (1-600)."
+                        }
+                    },
+                    "required": ["script"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "read_file",
+                "description": "Read a text file with line numbers (supports $KILN_ARTIFACTS, $KILN_WORK, $KILN_INPUTS, $KILN_CHAMPION). Faster and cleaner than cat/sed.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "File path (relative to $KILN_WORK or using $KILN_ARTIFACTS/...)."
+                        },
+                        "start_line": {
+                            "type": "integer",
+                            "description": "1-based start line (default 1)."
+                        },
+                        "end_line": {
+                            "type": "integer",
+                            "description": "1-based inclusive end line (default start_line + 300)."
+                        }
+                    },
+                    "required": ["path"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "edit_file",
+                "description": "Surgical exact-match search/replace in an existing file inside $KILN_ARTIFACTS or $KILN_WORK. Safer and far cheaper than rewriting whole files via heredoc. Provide either target+replacement OR an edits array.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "path": {
+                            "type": "string",
+                            "description": "Writable file path inside $KILN_ARTIFACTS or $KILN_WORK."
+                        },
+                        "target": {
+                            "type": "string",
+                            "description": "Exact verbatim substring to replace."
+                        },
+                        "replacement": {
+                            "type": "string",
+                            "description": "Replacement text."
+                        },
+                        "edits": {
+                            "type": "array",
+                            "description": "Optional list of {target, replacement} pairs applied atomically.",
+                            "items": {
+                                "type": "object",
+                                "properties": {
+                                    "target": { "type": "string" },
+                                    "replacement": { "type": "string" }
+                                },
+                                "required": ["target", "replacement"]
+                            }
+                        }
+                    },
+                    "required": ["path"]
+                }
+            }
+        },
+        {
+            "type": "function",
+            "function": {
+                "name": "js_eval",
+                "description": "Code Mode (Node.js) inside the sandbox with prewired global `kiln` SDK: `kiln.read(path,s,e)`, `kiln.write(path,txt)`, `kiln.edit(path,target,repl)`, `kiln.files(dir)`, `kiln.grep(regex,dir)`, `kiln.sh(cmd,timeout)`, `kiln.check()`, `kiln.mcp(srv,tool,args)`. Supports top-level `await` and `return`. Use to batch multi-file search, edits, filtering, and checks in ONE turn without flooding context.",
+                "parameters": {
+                    "type": "object",
+                    "properties": {
+                        "code": {
+                            "type": "string",
+                            "description": "JavaScript body (async/await and return supported; global `kiln` SDK preloaded)."
+                        },
+                        "timeout_sec": {
+                            "type": "integer",
+                            "description": "Optional timeout in seconds (1-600)."
+                        }
+                    },
+                    "required": ["code"]
+                }
+            }
+        }
+    ])
 }

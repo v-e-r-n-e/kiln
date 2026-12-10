@@ -56,6 +56,14 @@ ALGOCORE12: list[dict[str, Any]] = [
     {"id": "min_weight_assignment", "n": 380, "domain": "combinatorics"},
 ]
 
+# 4 genuinely unseen AlgoTune tasks (never inspected during kiln development), calibrated to ~16-60ms ref
+UNSEEN4: list[dict[str, Any]] = [
+    {"id": "pagerank", "n": 600, "domain": "graph"},
+    {"id": "kmeans", "n": 100, "domain": "ml"},
+    {"id": "pde_heat1d", "n": 5, "domain": "pde"},
+    {"id": "matrix_exponential", "n": 150, "domain": "linalg"},
+]
+
 
 EVAL_WORKER_PY = r'''#!/usr/bin/env python3
 """Standalone AlgoTune task evaluator (dev inside sandbox or held-out test on host)."""
@@ -631,7 +639,7 @@ def run_one_task(
                 "--json",
                 "--quiet",
             ]
-            hard_timeout = (max_wall_s * max(3, math.ceil(evolve_ants / max(1, evolve_conc)))) + 600
+            hard_timeout = (max_wall_s * (math.ceil(evolve_ants / max(1, evolve_conc)) + 4)) + 600
         else:
             raise ValueError(f"Unknown mode: {mode}")
 
@@ -699,6 +707,7 @@ def main() -> int:
     ap.add_argument("--max-wall-s", type=int, default=180)
     ap.add_argument("--evolve-ants", type=int, default=12)
     ap.add_argument("--evolve-conc", type=int, default=4)
+    ap.add_argument("--suite", choices=["core12", "unseen4"], default="core12")
     ap.add_argument("--ids", help="Optional comma-separated subset of task IDs")
     ap.add_argument("--out-dir", default=str(BENCH_DIR / "runs"))
     args = ap.parse_args()
@@ -711,7 +720,8 @@ def main() -> int:
         return 1
 
     wanted = set(x.strip() for x in args.ids.split(",") if x.strip()) if args.ids else None
-    tasks = [t for t in ALGOCORE12 if not wanted or t["id"] in wanted]
+    pool_tasks = UNSEEN4 if args.suite == "unseen4" else ALGOCORE12
+    tasks = [t for t in pool_tasks if not wanted or t["id"] in wanted]
     if not tasks:
         print("No matching AlgoTune tasks!", file=sys.stderr)
         return 1

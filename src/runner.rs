@@ -12,10 +12,11 @@ use std::time::Instant;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
-use crate::llm::{bash_tool_schema, extract_bash_args, LLMClient};
+use crate::llm::{extract_bash_args, worker_tool_schemas, LLMClient};
 use crate::mcp::MCPProxy;
 use crate::sandbox::{copy_tree_cow, ExecResult, Sandbox, SandboxConfig};
 use crate::teach::{load_teaching_bundle, TeachingBundle};
+use crate::tools::{exec_edit_file, exec_js_eval, exec_read_file, is_ignored_dir_name};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CheckResult {
@@ -102,7 +103,8 @@ pub fn list_tree(root: &Path, max_files: usize) -> Vec<String> {
                     Ok(r) => r.to_string_lossy().to_string(),
                     Err(_) => continue,
                 };
-                if rel == ".git" || rel.starts_with(".git/") || rel == ".kiln" || rel.starts_with(".kiln/") {
+                let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
+                if is_ignored_dir_name(fname) {
                     continue;
                 }
                 if p.is_dir() {
@@ -310,15 +312,21 @@ pub fn collect_artifact_snapshot(artifacts_dir: &Path, max_total_chars: usize) -
 }
 
 fn build_system_prompt(sb: &Sandbox, live_workspace: bool) -> String {
+    let tool_guide = "Tools available inside your OS sandbox:\n\
+        - `read_file(path, start_line?, end_line?)`: fast line-numbered file reads (supports $KILN_ARTIFACTS, $KILN_INPUTS, $KILN_WORK, $KILN_CHAMPION).\n\
+        - `edit_file(path, target, replacement | edits)`: atomic exact-match search/replace — prefer this over rewriting whole files via heredoc.\n\
+        - `js_eval(code, timeout_sec?)`: Code Mode (Node.js) with prewired `kiln` SDK (`kiln.read`, `kiln.write`, `kiln.edit`, `kiln.files`, `kiln.grep`, `kiln.sh`, `kiln.check`, `kiln.mcp`) to batch multi-file search/edit/check loops in 1 turn without flooding context.\n\
+        - `bash(script, timeout_sec?)`: multi-line bash scripts (compilers, tests, git, profilers).";
     if live_workspace {
         format!(
             "You are an autonomous software/systems engineer inside a live Linux container. There is no human to chat with.\n\
              - Task spec (READ-ONLY): {}/spec.md\n\
              - Scratch space: {}\n\n\
+             {}\n\n\
              Goal: satisfy {}/spec.md directly inside the live container filesystem (e.g. /app or the paths named in the task). \
-             Use the `bash` tool for all actions. Compile scratch binaries/tests in /tmp so you never leave untracked debris in the task directory. \
+             Compile scratch binaries/tests in /tmp so you never leave untracked debris in the task directory. \
              Verify every requirement thoroughly, then stop calling tools immediately when complete.",
-            sb.inputs_path, sb.work_path, sb.inputs_path
+            sb.inputs_path, sb.work_path, tool_guide, sb.inputs_path
         )
     } else {
         format!(
@@ -326,11 +334,11 @@ fn build_system_prompt(sb: &Sandbox, live_workspace: bool) -> String {
              - Inputs (READ-ONLY): {}\n\
              - Workspace (read-write): {}\n\
              - Deliverables (read-write): {}\n\n\
+             {}\n\n\
              Goal: satisfy {}/spec.md and pass all executable checks in {}/checks (and ratchet_checks if present). \
              Place final deliverables in {}.\n\
-             Use the `bash` tool for all actions. Keep outputs focused (rg, sed, head, tail, pytest -q). \
-             Stop calling tools only when deliverables are complete and verified.",
-            sb.inputs_path, sb.work_path, sb.artifacts_path, sb.inputs_path, sb.inputs_path, sb.artifacts_path
+             Keep outputs focused. Stop calling tools only when deliverables are complete and verified.",
+            sb.inputs_path, sb.work_path, sb.artifacts_path, tool_guide, sb.inputs_path, sb.inputs_path, sb.artifacts_path
         )
     }
 }
@@ -465,7 +473,7 @@ fn build_epoch_seed(
             gate_feedback
         ));
     }
-    parts.push("Proceed using bash.".to_string());
+    parts.push("Proceed using read_file, edit_file, js_eval, or bash.".to_string());
     parts.join("\n\n")
 }
 
@@ -662,7 +670,8 @@ pub async fn run_single_with_ref(
         .iter()
         .filter_map(|p| p.file_name().and_then(|s| s.to_str()).map(String::from))
         .collect();
-    let tools = bash_tool_schema();
+    let tools = worker_tool_schemas();
+    let mut js_seq: usize = 0;
 
     let emit = |msg: &str| {
         if !quiet {
@@ -763,25 +772,82 @@ pub async fn run_single_with_ref(
                 }
 
                 for tc in &resp.tool_calls {
-                    let (cmd, timeout_override) = extract_bash_args(&tc.arguments);
-                    let res = if cmd.is_empty() {
-                        ExecResult {
-                            command: String::new(),
-                            exit_code: 2,
-                            output: "[error: empty script]".to_string(),
-                            truncated: false,
-                            total_lines: 1,
-                            total_bytes: 20,
-                            spill_path: String::new(),
-                            cwd: sb.work_path.clone(),
-                            duration_s: 0.0,
-                            timed_out: false,
+                    let res = match tc.name.as_str() {
+                        "read_file" => {
+                            let r = exec_read_file(
+                                &tc.arguments,
+                                &sb,
+                                &work_dir,
+                                &artifacts_dir,
+                                inputs_dir,
+                                ref_champion_dir,
+                                config.live_workspace,
+                            )
+                            .await;
+                            let p = tc.arguments.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                            cmd_history.push(format!("read_file {}  # exit {}", p, r.exit_code));
+                            r
                         }
-                    } else {
-                        let r = sb.exec(&cmd, timeout_override).await;
-                        let one_line: String = cmd.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(110).collect();
-                        cmd_history.push(format!("$ {}  # exit {}", one_line, r.exit_code));
-                        r
+                        "edit_file" => {
+                            let r = exec_edit_file(
+                                &tc.arguments,
+                                &sb,
+                                &work_dir,
+                                &artifacts_dir,
+                                inputs_dir,
+                                ref_champion_dir,
+                                config.live_workspace,
+                            )
+                            .await;
+                            let p = tc.arguments.get("path").and_then(|v| v.as_str()).unwrap_or("");
+                            cmd_history.push(format!("edit_file {}  # exit {}", p, r.exit_code));
+                            r
+                        }
+                        "js_eval" => {
+                            js_seq += 1;
+                            let r = exec_js_eval(&tc.arguments, &sb, &work_dir, js_seq).await;
+                            let preview: String = tc
+                                .arguments
+                                .get("code")
+                                .and_then(|v| v.as_str())
+                                .unwrap_or("")
+                                .split_whitespace()
+                                .collect::<Vec<_>>()
+                                .join(" ")
+                                .chars()
+                                .take(90)
+                                .collect();
+                            cmd_history.push(format!("js_eval {}  # exit {}", preview, r.exit_code));
+                            r
+                        }
+                        _ => {
+                            let (cmd, timeout_override) = extract_bash_args(&tc.arguments);
+                            if cmd.is_empty() {
+                                ExecResult {
+                                    command: String::new(),
+                                    exit_code: 2,
+                                    output: "[error: empty script]".to_string(),
+                                    truncated: false,
+                                    total_lines: 1,
+                                    total_bytes: 20,
+                                    spill_path: String::new(),
+                                    cwd: sb.work_path.clone(),
+                                    duration_s: 0.0,
+                                    timed_out: false,
+                                }
+                            } else {
+                                let r = sb.exec(&cmd, timeout_override).await;
+                                let one_line: String = cmd
+                                    .split_whitespace()
+                                    .collect::<Vec<_>>()
+                                    .join(" ")
+                                    .chars()
+                                    .take(110)
+                                    .collect();
+                                cmd_history.push(format!("$ {}  # exit {}", one_line, r.exit_code));
+                                r
+                            }
+                        }
                     };
 
                     if res.exit_code != 0 {
@@ -862,7 +928,8 @@ pub async fn run_single_with_ref(
                             "type": "bash",
                             "epoch": epoch,
                             "turn": turn,
-                            "command": cmd,
+                            "tool": tc.name,
+                            "command": res.command,
                             "exit_code": res.exit_code,
                             "duration_s": res.duration_s,
                             "truncated": res.truncated,
