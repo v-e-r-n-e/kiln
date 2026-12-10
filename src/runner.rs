@@ -82,6 +82,8 @@ pub struct RunSummary {
     pub breaker_notes: String,
     pub artifact_files: Vec<String>,
     pub checks: Vec<CheckResult>,
+    #[serde(default)]
+    pub final_note: String,
     pub error: String,
 }
 
@@ -627,6 +629,7 @@ pub async fn run_single_with_ref(
         breaker_notes: String::new(),
         artifact_files: Vec::new(),
         checks: Vec::new(),
+        final_note: String::new(),
         error: String::new(),
     };
 
@@ -734,6 +737,17 @@ pub async fn run_single_with_ref(
 
                 if resp.tool_calls.is_empty() {
                     agent_declared_done = true;
+                    let note_clean: String = resp
+                        .content
+                        .split_whitespace()
+                        .collect::<Vec<_>>()
+                        .join(" ")
+                        .chars()
+                        .take(280)
+                        .collect();
+                    if !note_clean.is_empty() {
+                        summary.final_note = note_clean.clone();
+                    }
                     trace_buf.push(
                         json!({
                             "type": "declare_done",
@@ -741,7 +755,7 @@ pub async fn run_single_with_ref(
                             "turn": turn,
                             "prompt_tokens": resp.prompt_tokens,
                             "completion_tokens": resp.completion_tokens,
-                            "note": resp.content.chars().take(300).collect::<String>(),
+                            "note": note_clean,
                         })
                         .to_string(),
                     );

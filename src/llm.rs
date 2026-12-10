@@ -51,7 +51,7 @@ impl LLMClient {
             .pool_max_idle_per_host(128)
             .tcp_keepalive(Duration::from_secs(30))
             .timeout(Duration::from_secs(180))
-            .user_agent("kiln/0.2.0")
+            .user_agent("kiln/0.4.0")
             .build()?;
         Ok(Self::with_http(http, model, base_url, api_key, temperature))
     }

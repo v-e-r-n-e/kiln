@@ -204,12 +204,21 @@ enum Commands {
         /// Max simultaneous local CPU bash/check subprocesses
         #[arg(long)]
         exec_slots: Option<usize>,
-        /// Max bash turns per evolutionary micro-ant (keep small: 4-8)
-        #[arg(long, default_value_t = 6)]
+        /// Max bash turns per focused micro-ant (subtask/mutation)
+        #[arg(long, default_value_t = 14)]
         ant_turns: usize,
+        /// Max bash turns for deep seed and macro-leap explorer ants
+        #[arg(long, default_value_t = 24)]
+        seed_turns: usize,
         /// Trigger an Executable Bar-Raiser environmental shift every K accepted mutations (0 = off)
         #[arg(long, default_value_t = 12)]
         raiser_every: usize,
+        /// Run Macro Sub-Task Coordinator every K completed ants to decompose bottlenecks & allocate ant budgets (0 = off)
+        #[arg(long, default_value_t = 4)]
+        macro_every: usize,
+        /// MAP-Elites lineage set: auto (detects KILN_SCORE) | app | opt
+        #[arg(long, default_value = "auto")]
+        niches: String,
         /// Pre-seed the archive from an existing artifacts/ directory
         #[arg(long)]
         seed_from: Option<PathBuf>,
@@ -229,7 +238,7 @@ enum Commands {
         #[arg(long, default_value = "auto")]
         sandbox: String,
         /// Max epoch context tokens per micro-ant
-        #[arg(long, default_value_t = 24000)]
+        #[arg(long, default_value_t = 64000)]
         max_epoch_tokens: u64,
         /// Hard token budget across the entire evolutionary run
         #[arg(long, default_value_t = 15_000_000)]
@@ -430,7 +439,10 @@ async fn real_main() -> Result<ExitCode> {
             concurrency,
             exec_slots,
             ant_turns,
+            seed_turns,
             raiser_every,
+            macro_every,
+            niches,
             seed_from,
             model,
             raiser_model,
@@ -462,10 +474,10 @@ async fn real_main() -> Result<ExitCode> {
             let raiser_llm = base_llm.clone_with_model(&r_model, Some(0.2));
 
             let cfg = RunConfig {
-                max_epochs: 4,
-                max_turns_per_epoch: 20,
+                max_epochs: 2,
+                max_turns_per_epoch: seed_turns.max(ant_turns),
                 max_epoch_tokens,
-                max_total_tokens: 800_000,
+                max_total_tokens: 4_000_000,
                 max_wall_s: if max_wall_s > 0 { Some(max_wall_s) } else { None },
                 live_workspace: false,
                 breaker: false,
@@ -505,7 +517,10 @@ async fn real_main() -> Result<ExitCode> {
                 concurrency.max(1),
                 slots,
                 ant_turns.max(2),
+                seed_turns.max(ant_turns.max(2)),
                 raiser_every,
+                macro_every,
+                niches,
                 anchor,
                 seed_abs.as_deref(),
                 max_batch_tokens,
@@ -813,5 +828,62 @@ mod tests {
         );
         assert_eq!(parse_kiln_score("KILN_SCORE: NaN\n"), None);
         assert_eq!(parse_kiln_score("all good"), None);
+    }
+
+    #[test]
+    fn test_extract_bash_args_script_and_timeout() {
+        use crate::llm::extract_bash_args;
+        let (s1, t1) = extract_bash_args(&serde_json::json!({"script": "echo hi\nls", "timeout_sec": 900}));
+        assert_eq!(s1, "echo hi\nls");
+        assert_eq!(t1, Some(600)); // clamped to 600s max
+        let (s2, t2) = extract_bash_args(&serde_json::json!({"command": "pwd"}));
+        assert_eq!(s2, "pwd");
+        assert_eq!(t2, None);
+    }
+
+    #[test]
+    fn test_dir_source_bytes_ignores_binaries() {
+        use crate::evolve::dir_source_bytes;
+        let td = std::env::temp_dir().join(format!("kiln-srcbytes-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&td);
+        fs::create_dir_all(&td).unwrap();
+        fs::write(td.join("solver.py"), "print(1)\n").unwrap();
+        fs::write(td.join("_fast.so"), vec![0u8; 50_000]).unwrap();
+        fs::write(td.join("compiled.pyc"), vec![0u8; 4_000]).unwrap();
+        assert_eq!(dir_source_bytes(&td), 9);
+        let _ = fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn test_subtask_budget_allocator_prunes_dead_ends() {
+        use crate::evolve::{pick_subtask, SubTask};
+        let mut tasks = vec![
+            SubTask {
+                slug: "dead-end".into(),
+                title: "Dead".into(),
+                directive: "try threads".into(),
+                allocated_ants: 4,
+                ants_spent: 2,
+                improvements: 0,
+                fail_streak: 2,
+                best_score: None,
+                active: true,
+            },
+            SubTask {
+                slug: "winner".into(),
+                title: "Win".into(),
+                directive: "bit-parallel C".into(),
+                allocated_ants: 4,
+                ants_spent: 1,
+                improvements: 1,
+                fail_streak: 0,
+                best_score: Some(50.0),
+                active: true,
+            },
+        ];
+        let picked = pick_subtask(&mut tasks).expect("should pick active subtask");
+        assert_eq!(picked.slug, "winner");
+        assert!(!tasks[0].active, "dead-end subtask with fail_streak>=2 should be pruned");
+        assert_eq!(tasks[1].ants_spent, 2);
     }
 }
