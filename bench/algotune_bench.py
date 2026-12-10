@@ -68,6 +68,7 @@ UNSEEN4: list[dict[str, Any]] = [
 EVAL_WORKER_PY = r'''#!/usr/bin/env python3
 """Standalone AlgoTune task evaluator (dev inside sandbox or held-out test on host)."""
 import argparse
+import copy
 import importlib.util
 import json
 import statistics
@@ -212,17 +213,26 @@ def main() -> int:
                 print(res["error"], file=sys.stderr)
             return 1
 
-        # Interleaved timing (median of repeats) to neutralize CPU frequency drift
+        # Interleaved timing on FRESH deep-copied inputs (prevents in-place mutation or id(prob) caching!)
         r_runs = []
         s_runs = []
         for _ in range(args.repeats):
+            p_ref = copy.deepcopy(prob)
             t0 = time.perf_counter()
-            task.solve(prob)
+            task.solve(p_ref)
             r_runs.append((time.perf_counter() - t0) * 1000.0)
 
+            p_sol = copy.deepcopy(prob)
             t1 = time.perf_counter()
-            solver.solve(prob)
+            out_t = solver.solve(p_sol)
             s_runs.append((time.perf_counter() - t1) * 1000.0)
+            if not task.is_solution(prob, out_t):
+                res = {"valid": False, "error": f"timed repeat failed is_solution() on seed={seed}", "speedup": 0.0}
+                if args.json_out:
+                    print(json.dumps(res))
+                else:
+                    print(res["error"], file=sys.stderr)
+                return 1
 
         rm = statistics.median(r_runs)
         sm = max(statistics.median(s_runs), 1e-6)
@@ -342,6 +352,8 @@ mkdir -p "$NUMBA_CACHE_DIR"
 export OMP_NUM_THREADS=1
 export OPENBLAS_NUM_THREADS=1
 export MKL_NUM_THREADS=1
+export NUMBA_NUM_THREADS=1
+export VECLIB_MAXIMUM_THREADS=1
 exec "{VENV_PYTHON}" "$KILN_INPUTS/eval_dev.py" \\
   --algotune-root "{ALGOTUNE_ROOT}" \\
   --task-id "{task_id}" \\
@@ -369,9 +381,14 @@ def grade_heldout(task: dict[str, Any], solver_path: Path, timeout_s: int = 90) 
     env["OMP_NUM_THREADS"] = "1"
     env["OPENBLAS_NUM_THREADS"] = "1"
     env["MKL_NUM_THREADS"] = "1"
+    env["NUMBA_NUM_THREADS"] = "1"
+    env["VECLIB_MAXIMUM_THREADS"] = "1"
     env["NUMBA_CACHE_DIR"] = "/tmp/kiln_algotune_numba_cache"
 
-    cmd = [
+    cmd = []
+    if shutil.which("taskset"):
+        cmd.extend(["taskset", "-c", "0"])
+    cmd.extend([
         str(VENV_PYTHON),
         str(eval_script),
         "--algotune-root", str(ALGOTUNE_ROOT),
@@ -381,7 +398,7 @@ def grade_heldout(task: dict[str, Any], solver_path: Path, timeout_s: int = 90) 
         "--solver", str(solver_path),
         "--repeats", "3",
         "--json-out",
-    ]
+    ])
     try:
         proc = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout_s, env=env)
         out = proc.stdout.strip().splitlines()
@@ -510,6 +527,9 @@ def run_claude_code(
 
     if log_path.is_file():
         raw_log = log_path.read_text(encoding="utf-8", errors="replace")
+        seen_msg_ids: set[str] = set()
+        res_comp = 0
+        res_tot = 0
         for line in raw_log.splitlines():
             line = line.strip()
             if not line.startswith("{"):
@@ -520,10 +540,16 @@ def run_claude_code(
                     u = ev.get("usage") or {}
                     in_t = int(u.get("input_tokens") or 0) + int(u.get("cache_read_input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0)
                     out_t = int(u.get("output_tokens") or 0)
-                    comp_tok = max(comp_tok, out_t)
-                    tot_tok = max(tot_tok, in_t + out_t)
+                    res_comp = max(res_comp, out_t)
+                    res_tot = max(res_tot, in_t + out_t)
                 elif ev.get("type") == "assistant":
-                    u = ((ev.get("message") or {}).get("usage")) or {}
+                    msg = ev.get("message") or {}
+                    mid = msg.get("id") or ""
+                    if mid and mid in seen_msg_ids:
+                        continue
+                    if mid:
+                        seen_msg_ids.add(mid)
+                    u = msg.get("usage") or {}
                     if u:
                         out_t = int(u.get("output_tokens") or 0)
                         in_t = int(u.get("input_tokens") or 0) + int(u.get("cache_read_input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0)
@@ -531,9 +557,74 @@ def run_claude_code(
                         tot_tok += in_t + out_t
             except Exception:
                 pass
+        if res_comp > 0:
+            comp_tok = res_comp
+            tot_tok = max(tot_tok, res_tot)
         for m in re.finditer(r"KILN_SCORE:\s*([0-9]+(?:\.[0-9]+)?)", raw_log):
             dev_score = max(dev_score, float(m.group(1)))
     return comp_tok, tot_tok, dev_score, note
+
+
+def run_claude_code_bok(
+    task: dict[str, Any],
+    proj_dir: Path,
+    base_url: str,
+    model: str,
+    max_wall_s: int,
+    k_trials: int,
+    env: dict[str, str],
+) -> tuple[int, int, float, str]:
+    """Fair Best-of-K `claude-code` control: runs K independent trials with save-on-pass
+    verification and promotes the highest dev-scoring verified trial to `proj_dir/artifacts`."""
+    total_comp = 0
+    total_tok = 0
+    best_dev = 0.0
+    best_art: Path | None = None
+    notes: list[str] = []
+
+    def _one_trial(t_idx: int) -> tuple[int, int, float, Path | None, str]:
+        tdir = proj_dir / f"cc_trial_{t_idx:02d}"
+        build_kiln_project(task, tdir)
+        ct, tt, _, nt = run_claude_code(task, tdir, base_url, model, max_wall_s, env)
+        # Verify trial's artifacts/solver.py cleanly via 01_bench.sh (strict dev score)
+        score = 0.0
+        art = tdir / "artifacts"
+        if (art / "solver.py").is_file():
+            cenv = env.copy()
+            cenv["KILN_INPUTS"] = str((tdir / "inputs").resolve())
+            cenv["KILN_WORK"] = str((tdir / "work").resolve())
+            cenv["KILN_ARTIFACTS"] = str(art.resolve())
+            try:
+                p = subprocess.run(
+                    ["bash", str(tdir / "inputs" / "checks" / "01_bench.sh")],
+                    capture_output=True, text=True, timeout=60, env=cenv,
+                )
+                if p.returncode == 0:
+                    ms = re.findall(r"KILN_SCORE:\s*([0-9]+(?:\.[0-9]+)?)", p.stdout + "\n" + p.stderr)
+                    if ms:
+                        score = float(ms[-1])
+            except Exception:
+                pass
+        return ct, tt, score, (art if score > 0.0 else None), nt
+
+    with ThreadPoolExecutor(max_workers=max(1, k_trials)) as pool:
+        futs = [pool.submit(_one_trial, i + 1) for i in range(k_trials)]
+        for f in as_completed(futs):
+            ct, tt, sc, art, nt = f.result()
+            total_comp += ct
+            total_tok += tt
+            if nt:
+                notes.append(nt)
+            if art is not None and sc > best_dev:
+                best_dev = sc
+                best_art = art
+
+    if best_art is not None:
+        dst = proj_dir / "artifacts"
+        shutil.rmtree(dst, ignore_errors=True)
+        shutil.copytree(best_art, dst)
+    note = f"BoK(K={k_trials})" + (f" [{notes[0]}]" if notes and best_art is None else "")
+    return total_comp, total_tok, best_dev, note
 
 
 def run_one_task(
@@ -569,6 +660,8 @@ def run_one_task(
         comp_tok, tot_tok, extra_note = run_single_shot(task, proj_dir, base_url, model, max_wall_s)
     elif mode == "claude-code":
         comp_tok, tot_tok, dev_score, extra_note = run_claude_code(task, proj_dir, base_url, model, max_wall_s, env)
+    elif mode == "claude-code-bok":
+        comp_tok, tot_tok, dev_score, extra_note = run_claude_code_bok(task, proj_dir, base_url, model, max_wall_s, evolve_conc, env)
     else:
         if mode == "iso":
             cmd = [
@@ -650,6 +743,8 @@ def run_one_task(
                 tot_tok = int(meta.get("total_tokens") or 0)
                 if mode == "evolve":
                     dev_score = float(meta.get("best_score") or 0.0)
+                    # All-inclusive completion tokens (ants + Breeder + Macro Profiler + Bar-Raiser + Judge)
+                    comp_tok = int(meta.get("total_completion_tokens") or 0)
                 else:
                     for rd in (meta.get("rounds") or []):
                         for r in (rd.get("runs") or []):
@@ -660,15 +755,16 @@ def run_one_task(
         except subprocess.TimeoutExpired:
             extra_note = f"outer timeout ({hard_timeout}s)"
 
-        # Sum exact completion tokens across all run result.json files
-        for rf in (proj_dir / "runs").rglob("result.json"):
-            try:
-                rd = json.loads(rf.read_text(encoding="utf-8"))
-                comp_tok += int(rd.get("completion_tokens") or 0)
-                if tot_tok == 0:
-                    tot_tok += int(rd.get("total_tokens") or 0)
-            except Exception:
-                pass
+        # Fallback sum across result.json files if meta did not populate total_completion_tokens
+        if comp_tok == 0:
+            for rf in (proj_dir / "runs").rglob("result.json"):
+                try:
+                    rd = json.loads(rf.read_text(encoding="utf-8"))
+                    comp_tok += int(rd.get("completion_tokens") or 0)
+                    if tot_tok == 0:
+                        tot_tok += int(rd.get("total_tokens") or 0)
+                except Exception:
+                    pass
 
     wall_s = round(time.monotonic() - t0, 2)
     print(
@@ -698,7 +794,7 @@ def gmean(vals: list[float]) -> float:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="AlgoTune continuous-score benchmark for kiln on DS4.1 Flash")
-    ap.add_argument("--mode", choices=["single", "iso", "ratchet", "evolve", "claude-code"], default="evolve")
+    ap.add_argument("--mode", choices=["single", "iso", "ratchet", "evolve", "claude-code", "claude-code-bok"], default="evolve")
     ap.add_argument("--sandbox", default="auto")
     ap.add_argument("--base-url", default="http://llm-hub:8000/v1")
     ap.add_argument("--model", default="DeepSeek-V4.1-Flash")

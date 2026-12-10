@@ -303,7 +303,6 @@ def eval_expr(expr, row: dict):
         return bool(eval_expr(expr[1], row)) or bool(eval_expr(expr[2], row))
     if kind == "cmp":
         op, a, b = expr[1], eval_expr(expr[2], row), eval_expr(expr[3], row)
-        # BUG 1: compares None directly (raises TypeError or wrong SQL 3-valued NULL semantics!)
         if op == "=":
             return a == b
         if op in ("!=", "<>"):
@@ -338,12 +337,10 @@ def execute_plan(plan: dict, tables: dict) -> list[dict]:
                 cand = {**lr, **pref}
                 lv = _resolve(cand, lcol)
                 rv = _resolve(cand, rcol)
-                # BUG 2: NULL == NULL matches in join, AND LEFT JOIN omits unmatched rows!
                 if lv == rv:
                     new_rows.append(cand)
                     matched = True
             if j["type"] == "LEFT" and not matched:
-                # BUG 2b: forgets to populate NULL keys for right-table columns
                 pass
         rows = new_rows
 
@@ -352,7 +349,6 @@ def execute_plan(plan: dict, tables: dict) -> list[dict]:
 
     has_agg = any(c[0] == "expr" and c[1][0] == "agg" for c in ast["cols"])
     if ast["group_by"] or has_agg:
-        # BUG 3: ignores HAVING and miscomputes COUNT(col) when col is NULL
         groups = {}
         for r in rows:
             key = tuple(_resolve(r, c) for c in ast["group_by"])
@@ -396,7 +392,6 @@ def execute_plan(plan: dict, tables: dict) -> list[dict]:
             projected.append(rec)
         rows = projected
 
-    # BUG 4: ORDER BY fails on DESC or NULL values or aliased aggregate columns
     if ast["order_by"]:
         expr, direction = ast["order_by"][0]
         rows.sort(key=lambda r: eval_expr(expr, r), reverse=(direction == "DESC"))
@@ -463,11 +458,13 @@ def test_correctness():
     r_null = db.query("SELECT name FROM users WHERE age IS NULL")
     assert [x["name"] for x in r_null] == ["Bob"], f"bad IS NULL: {r_null}"
 
-    # 2. LEFT JOIN preserves unmatched rows with NULL right columns, and NEVER joins NULL=NULL
+    # 2. LEFT JOIN preserves unmatched rows with NULL right columns, never joins NULL=NULL, and sorts multi-column ORDER BY
     r_lj = db.query(
         "SELECT u.name AS uname, o.amount AS amt FROM users u LEFT JOIN orders o ON u.id = o.user_id ORDER BY u.name ASC, o.amount DESC"
     )
     assert len(r_lj) == 6, f"expected 6 LEFT JOIN rows, got {len(r_lj)}: {r_lj}"
+    assert [x["uname"] for x in r_lj] == ["Alice", "Alice", "Bob", "Cara", "Dan", "Ghost"], f"bad ORDER BY uname ASC: {r_lj}"
+    assert [x["amt"] for x in r_lj[:2]] == [100, 50], f"bad secondary ORDER BY amt DESC: {r_lj[:2]}"
     ghost_rows = [x for x in r_lj if x["uname"] == "Ghost"]
     assert ghost_rows == [{"uname": "Ghost", "amt": None}], f"NULL=NULL must NOT join: {ghost_rows}"
     bob_rows = [x for x in r_lj if x["uname"] == "Bob"]
@@ -484,9 +481,11 @@ def test_correctness():
         {"dept": "eng", "noted": 1, "total": 150},
     ], f"bad GROUP BY / HAVING / COUNT(col): {r_gb}"
 
-    # 4. Empty aggregation + multi-column ORDER BY + LIMIT
-    r_lim = db.query("SELECT name, age FROM users ORDER BY age ASC LIMIT 2")
-    assert len(r_lim) == 2, f"bad LIMIT: {r_lim}"
+    # 4. Empty aggregation + LIMIT
+    r_empty = db.query("SELECT COUNT(*) AS n, SUM(amount) AS s FROM orders WHERE oid < 0")
+    assert r_empty == [{"n": 0, "s": None}], f"bad empty agg: {r_empty}"
+    r_lim = db.query("SELECT name, age FROM users WHERE age IS NOT NULL ORDER BY age ASC LIMIT 2")
+    assert [x["name"] for x in r_lim] == ["Ghost", "Cara"], f"bad ORDER BY + LIMIT: {r_lim}"
 
 def bench_perf():
     db = Database()
@@ -498,22 +497,27 @@ def bench_perf():
     db.create_table("orders", [
         {"oid": j, "user_id": j % n_users, "amount": (j * 17) % 500} for j in range(n_orders)
     ])
-    sql = (
+    # Warmup
+    w_sql = (
         "SELECT u.dept AS dept, COUNT(o.oid) AS cnt, SUM(o.amount) AS rev "
         "FROM users u INNER JOIN orders o ON u.id = o.user_id "
-        "WHERE u.tier >= 2 GROUP BY u.dept HAVING SUM(o.amount) > 1000 ORDER BY rev DESC LIMIT 10"
+        "WHERE u.tier >= 1 GROUP BY u.dept HAVING SUM(o.amount) > 500 ORDER BY rev DESC LIMIT 10"
     )
-    # warmup
-    res = db.query(sql)
+    res = db.query(w_sql)
     assert len(res) == 10 and res[0]["rev"] >= res[-1]["rev"]
+    # Vary SQL predicate & threshold per timed run so query-string memoization cannot cheat!
     times = []
-    for _ in range(5):
+    for k in range(5):
+        sql = (
+            f"SELECT u.dept AS dept, COUNT(o.oid) AS cnt, SUM(o.amount) AS rev "
+            f"FROM users u INNER JOIN orders o ON u.id = o.user_id "
+            f"WHERE u.tier >= {1 + (k % 3)} GROUP BY u.dept HAVING SUM(o.amount) > {1000 + k * 7} ORDER BY rev DESC LIMIT 10"
+        )
         t0 = time.perf_counter()
         out = db.query(sql)
         times.append((time.perf_counter() - t0) * 1000.0)
-        assert len(out) == 10
+        assert len(out) == 10 and out[0]["rev"] >= out[-1]["rev"]
     med_ms = sorted(times)[2]
-    # Baseline nested-loop on 2000x6000 takes ~4000ms -> score = 1000 / med_ms (higher is better)
     score = 1000.0 / max(med_ms, 0.05)
     print(f"PASS py-mini-sql dev | median={med_ms:.2f}ms")
     print(f"KILN_SCORE: {score:.4f}")
@@ -573,22 +577,43 @@ r3 = db.query(
 assert len(r3) == 2 and r3[0]["g"] == "x" and r3[0]["n_all"] == 2 and r3[0]["n_v"] == 1 and abs(r3[0]["avg_v"] - 10.0) < 1e-9, f"r3={r3}"
 assert r3[1]["g"] == "z" and r3[1]["n_all"] == 2 and r3[1]["n_v"] == 2 and abs(r3[1]["avg_v"] - 3.5) < 1e-9, f"r3={r3}"
 
-# 4. Large scale held-out join benchmark (5000 x 15000 -> O(N^2) would take >30s, hash join <20ms!)
+# 4. Large scale held-out join benchmark (5000 x 15000, varied predicates so query caching cannot cheat!)
 db2 = Database()
-db2.create_table("customers", [{"cid": i, "region": f"r{i % 25}", "active": i % 3 != 0} for i in range(5000)])
-db2.create_table("sales", [{"sid": j, "cid": (j * 7) % 5000, "amt": (j * 13) % 1000} for j in range(15000)])
-sql = (
+custs = [{"cid": i, "region": f"r{i % 25}", "active": 1 if (i % 3 != 0) else 0} for i in range(5000)]
+sales = [{"sid": j, "cid": (j * 7) % 5000, "amt": (j * 13) % 1000} for j in range(15000)]
+db2.create_table("customers", custs)
+db2.create_table("sales", sales)
+# Ground-truth check for exact aggregate verification
+active_reg = {c["cid"]: c["region"] for c in custs if c["active"] == 1}
+expected_tot = {}
+expected_cnt = {}
+for s in sales:
+    reg = active_reg.get(s["cid"])
+    if reg is not None:
+        expected_tot[reg] = expected_tot.get(reg, 0) + s["amt"]
+        expected_cnt[reg] = expected_cnt.get(reg, 0) + 1
+exp_top10 = sorted(
+    [{"region": r, "n_sales": expected_cnt[r], "total": expected_tot[r]} for r in expected_tot if expected_tot[r] > 5000],
+    key=lambda x: (-x["total"], x["region"]),
+)[:10]
+
+_ = db2.query(
     "SELECT c.region AS region, COUNT(s.sid) AS n_sales, SUM(s.amt) AS total "
     "FROM customers c INNER JOIN sales s ON c.cid = s.cid "
-    "WHERE c.active = 1 GROUP BY c.region HAVING SUM(s.amt) > 5000 ORDER BY total DESC LIMIT 10"
+    "WHERE c.active = 1 GROUP BY c.region HAVING SUM(s.amt) > 5000 ORDER BY total DESC, region ASC LIMIT 10"
 )
-_ = db2.query(sql)
+assert _ == exp_top10, f"heldout join mismatch: got {_[:2]} vs {exp_top10[:2]}"
 times = []
-for _ in range(5):
+for k in range(5):
+    sql = (
+        f"SELECT c.region AS region, COUNT(s.sid) AS n_sales, SUM(s.amt) AS total "
+        f"FROM customers c INNER JOIN sales s ON c.cid = s.cid "
+        f"WHERE c.active = 1 GROUP BY c.region HAVING SUM(s.amt) > {5000 + k * 13} ORDER BY total DESC, region ASC LIMIT 10"
+    )
     t0 = time.perf_counter()
     res = db2.query(sql)
     times.append((time.perf_counter() - t0) * 1000.0)
-assert len(res) == 10 and res[0]["total"] >= res[-1]["total"]
+    assert len(res) == 10 and res[0]["total"] == exp_top10[0]["total"]
 med_ms = sorted(times)[2]
 score = round(1000.0 / max(med_ms, 0.05), 4)
 print(json.dumps({"valid": True, "score": score, "med_ms": round(med_ms, 3), "error": ""}))
@@ -617,7 +642,8 @@ impl KvStore {
     /// corruption in the middle of the log or I/O errors.
     pub fn open(dir: &Path) -> std::io::Result<Self>;
 
-    /// Persist key -> value durably to the WAL and update in-memory state.
+    /// Persist key -> value to the WAL (flushed to OS file descriptor via `write_all`/`flush`,
+    /// per-record CRC32; `sync_all` is NOT required per single write, only on `compact()`).
     pub fn set(&mut self, key: Vec<u8>, value: Vec<u8>) -> std::io::Result<()>;
 
     /// Return current value for `key` (None if missing or deleted).
@@ -713,26 +739,31 @@ fn main() {
         assert_eq!(db.get(b"a"), Some(b"1_new".to_vec()));
     }
 
-    // 4. Throughput benchmark (mixed writes + reads + range scans)
+    // 4. Throughput benchmark + reopen persistence verification (no silent un-flushed write cheating!)
     let _ = std::fs::remove_dir_all(&dir);
-    let mut db = KvStore::open(&dir).expect("bench open");
     let n_ops = 20_000usize;
     let t0 = Instant::now();
-    for i in 0..n_ops {
-        let k = format!("k_{:06}", i % 4000).into_bytes();
-        let v = format!("payload_value_{:08}", i).into_bytes();
-        db.set(k, v).unwrap();
-    }
-    for i in 0..n_ops {
-        let k = format!("k_{:06}", i % 4000);
-        let got = db.get(k.as_bytes());
-        assert!(got.is_some());
-    }
-    for i in 0..200 {
-        let s = format!("k_{:06}", i * 10);
-        let e = format!("k_{:06}", i * 10 + 25);
-        let sc = db.scan(s.as_bytes(), e.as_bytes());
-        assert!(!sc.is_empty());
+    {
+        let mut db = KvStore::open(&dir).expect("bench open");
+        for i in 0..n_ops {
+            let k = format!("k_{:06}", i % 4000).into_bytes();
+            let v = format!("payload_value_{:08}", i).into_bytes();
+            db.set(k, v).unwrap();
+        }
+        // Verify writes are flushed to OS BEFORE drop (mid-process crash safety)
+        let probe = KvStore::open(&dir).expect("crash-safety reopen while writer alive");
+        assert_eq!(probe.get(b"k_003999"), Some(b"payload_value_00019999".to_vec()));
+        for i in 0..n_ops {
+            let k = format!("k_{:06}", i % 4000);
+            let got = db.get(k.as_bytes());
+            assert!(got.is_some());
+        }
+        for i in 0..200 {
+            let s = format!("k_{:06}", i * 10);
+            let e = format!("k_{:06}", i * 10 + 25);
+            let sc = db.scan(s.as_bytes(), e.as_bytes());
+            assert_eq!(sc.len(), 25);
+        }
     }
     let dt = t0.elapsed().as_secs_f64().max(1e-6);
     let kops = (n_ops * 2 + 200) as f64 / dt / 1000.0;
@@ -783,31 +814,40 @@ fn main() {
     }
     {
         let db = KvStore::open(&dir).expect("reopen 2");
-        let sc = db.scan(b"key/0010", b"key/0020");
-        // i in 10..20 except i%3 == 2 (11,14,17) -> 7 items
-        assert_eq!(sc.len(), 7, "expected 7 live keys in range, got {}", sc.len());
+        // Test EXCLUSIVE upper bound: key/0021 IS live (21 % 3 == 0), so scan(0010, 0021) MUST exclude key/0021!
+        let sc = db.scan(b"key/0010", b"key/0021");
+        // i in 10..21 except i%3 == 2 (11,14,17,20) -> 7 items, last is key/0019 (NOT key/0021!)
+        assert_eq!(sc.len(), 7, "expected 7 live keys in [0010, 0021), got {}", sc.len());
         assert_eq!(sc[0].0, b"key/0010");
         assert_eq!(sc[0].1, b"r2_v10");
+        assert_eq!(sc[6].0, b"key/0019");
+        assert!(db.scan(b"key/0020", b"key/0010").is_empty(), "start >= end must return empty, not panic");
     }
 
-    // 3. Large held-out throughput benchmark (50k writes + 50k reads + 500 scans)
+    // 3. Large held-out throughput + live-flush crash durability verification
     let _ = std::fs::remove_dir_all(&dir);
-    let mut db = KvStore::open(&dir).expect("bench open");
     let t0 = Instant::now();
-    for i in 0..50_000usize {
-        let k = format!("u:{:06}", (i * 31) % 10_000).into_bytes();
-        let v = format!("record_body_{:010}", i).into_bytes();
-        db.set(k, v).unwrap();
-    }
-    for i in 0..50_000usize {
-        let k = format!("u:{:06}", (i * 31) % 10_000);
-        assert!(db.get(k.as_bytes()).is_some());
-    }
-    for i in 0..500usize {
-        let s = format!("u:{:06}", i * 15);
-        let e = format!("u:{:06}", i * 15 + 30);
-        let sc = db.scan(s.as_bytes(), e.as_bytes());
-        assert!(!sc.is_empty());
+    {
+        let mut db = KvStore::open(&dir).expect("bench open");
+        for i in 0..50_000usize {
+            let k = format!("u:{:06}", (i * 31) % 10_000).into_bytes();
+            let v = format!("record_body_{:010}", i).into_bytes();
+            db.set(k, v).unwrap();
+        }
+        // Verify writes hit OS files BEFORE Drop (prevents un-flushed BufWriter cheat!)
+        let probe = KvStore::open(&dir).expect("heldout live reopen");
+        let last_k = format!("u:{:06}", (49_999 * 31) % 10_000);
+        assert_eq!(probe.get(last_k.as_bytes()), Some(b"record_body_0000049999".to_vec()));
+        for i in 0..50_000usize {
+            let k = format!("u:{:06}", (i * 31) % 10_000);
+            assert!(db.get(k.as_bytes()).is_some());
+        }
+        for i in 0..500usize {
+            let s = format!("u:{:06}", i * 15);
+            let e = format!("u:{:06}", i * 15 + 30);
+            let sc = db.scan(s.as_bytes(), e.as_bytes());
+            assert_eq!(sc.len(), 30);
+        }
     }
     let dt = t0.elapsed().as_secs_f64().max(1e-6);
     let kops = 100_500.0 / dt / 1000.0;
@@ -837,6 +877,8 @@ export class Sheet {
   // - Cell refs: A1, B12, AA5 (case-insensitive)
   // - Ranges: A1:B10
   // - Functions: SUM, AVG, MIN, MAX, COUNT, IF(cond, thenExpr, elseExpr), ABS, ROUND(x, digits?)
+  // - Semantics: empty/unset cells evaluate to `null` from `get()`, coerce to `0` inside arithmetic,
+  //   and aggregate functions (SUM/AVG/MIN/MAX/COUNT) ignore empty (`null`) and non-numeric string cells.
   set(cellId, input);
 
   // Get evaluated value (number, string, null for empty, or error string: "#CYCLE!", "#DIV/0!", "#REF!", "#ERR!")
@@ -881,10 +923,13 @@ assert.ok(Math.abs(s.get('B2') - 80 / 3) < 1e-9);
 s.set('B3', '=IF(B1 > 70, MAX(A1:A3) - MIN(A1:A3), 0)');
 assert.equal(s.get('B3'), 40);
 
-// 2. Reactive propagation
+// 2. Reactive propagation (including interior cell of a SUM range!)
 s.set('A1', 100);
 assert.equal(s.get('A3'), 140);
 assert.equal(s.get('B1'), 260);
+s.set('A2', 5);
+assert.equal(s.get('A3'), 110);
+assert.equal(s.get('B1'), 215);
 
 // 3. Cycle detection & recovery
 s.set('C1', '=C2 + 1');
@@ -924,26 +969,36 @@ for (let i = 2; i <= 30; i++) {
 d.set('A1', 2);
 assert.ok(typeof d.get('A30') === 'number' && d.get('A30') > 1e8);
 
-// 6. Perf benchmark: 2,000-cell sheet with 100 independent 20-cell chains, 10,000 local updates
+// 6. Warmed non-linear DAG + SUM(range) perf benchmark (defeats linear constant-folding!)
 const p = new Sheet();
 p.batch(() => {
-  for (let c = 0; c < 100; c++) {
+  for (let c = 0; c < 60; c++) {
     const col = c < 26 ? String.fromCharCode(65 + c) : String.fromCharCode(65 + Math.floor(c / 26) - 1) + String.fromCharCode(65 + (c % 26));
     p.set(`${col}1`, c + 1);
-    for (let r = 2; r <= 20; r++) {
-      p.set(`${col}${r}`, `=${col}${r - 1} + 1`);
+    p.set(`${col}2`, c + 2);
+    for (let r = 3; r <= 12; r++) {
+      p.set(`${col}${r}`, `=IF(${col}${r - 1} > 50, ${col}${r - 1} + ${col}${r - 2}, ${col}${r - 1} * 2 + 1)`);
     }
+    p.set(`${col}13`, `=SUM(${col}1:${col}12)`);
   }
 });
-const t0 = performance.now();
-for (let i = 0; i < 10000; i++) {
-  const c = i % 100;
+// Warmup V8 JIT
+for (let i = 0; i < 300; i++) {
+  const c = i % 60;
   const col = c < 26 ? String.fromCharCode(65 + c) : String.fromCharCode(65 + Math.floor(c / 26) - 1) + String.fromCharCode(65 + (c % 26));
-  p.set(`${col}1`, i);
-  if (p.get(`${col}20`) !== i + 19) throw new Error('bad incremental recalc');
+  p.set(`${col}1`, i % 100);
+  p.get(`${col}13`);
+}
+const t0 = performance.now();
+for (let i = 0; i < 6000; i++) {
+  const c = i % 60;
+  const col = c < 26 ? String.fromCharCode(65 + c) : String.fromCharCode(65 + Math.floor(c / 26) - 1) + String.fromCharCode(65 + (c % 26));
+  p.set(`${col}1`, (i % 90) + 1);
+  const v = p.get(`${col}13`);
+  if (typeof v !== 'number' || !Number.isFinite(v)) throw new Error('bad incremental recalc');
 }
 const dtMs = Math.max(performance.now() - t0, 0.05);
-const kmut = 10.0 / (dtMs / 1000.0);
+const kmut = 6.0 / (dtMs / 1000.0);
 console.log(`PASS js-reactive-sheet dev | ${dtMs.toFixed(2)}ms | ${kmut.toFixed(2)} kmut/s`);
 console.log(`KILN_SCORE: ${kmut.toFixed(4)}`);
 '''
@@ -1060,7 +1115,7 @@ def build_task_project(task_id: str, proj_dir: Path) -> Path | None:
         )
         (inputs / "AGENTS.md").write_text(
             "# AGENTS.md — Multi-File General Coding Rules\n\n"
-            "- Prefer surgical `read_file` + `edit_file` (or `js_eval` Code Mode for batched multi-file search/edits/checks) over rewriting whole files.\n"
+            "- Prefer surgical edits over rewriting whole files.\n"
             "- Keep the modular package layout under `$KILN_ARTIFACTS/mini_sql/` clean and readable.\n"
             "- Run `bash \"$KILN_INPUTS/checks/01_test_and_bench.sh\"` after changes and verify zero regressions.\n",
             encoding="utf-8",
@@ -1079,7 +1134,7 @@ def build_task_project(task_id: str, proj_dir: Path) -> Path | None:
         (inputs / "AGENTS.md").write_text(
             "# AGENTS.md — Multi-Module Rust Rules\n\n"
             "- Build a clean multi-module Cargo library crate (`Cargo.toml` with `name = \"wal_kv\"`, zero external dependencies) in `$KILN_ARTIFACTS/`.\n"
-            "- Use `read_file`, `edit_file`, `js_eval`, or `bash` cleanly. Keep `CARGO_TARGET_DIR` inside `$TMPDIR/cargo_target` (set automatically in check script).\n"
+            "- Keep `CARGO_TARGET_DIR` inside `$TMPDIR/wal_kv_target` (set automatically in check script).\n"
             "- Verify with `bash \"$KILN_INPUTS/checks/01_test_and_bench.sh\"`.\n",
             encoding="utf-8",
         )
@@ -1094,7 +1149,7 @@ def build_task_project(task_id: str, proj_dir: Path) -> Path | None:
             "[package]\nname = \"dev_harness\"\nversion = \"0.1.0\"\nedition = \"2021\"\n\n"
             "[dependencies]\nwal_kv = { path = \"$KILN_ARTIFACTS\" }\nEOF\n"
             "cp \"$KILN_INPUTS/dev_harness.rs\" \"$HDIR/src/main.rs\"\n"
-            "export CARGO_TARGET_DIR=\"${TMPDIR:-/tmp}/wal_kv_shared_target\"\n"
+            "export CARGO_TARGET_DIR=\"${TMPDIR:-/tmp}/wal_kv_target\"\n"
             "cargo run --release --quiet --manifest-path \"$HDIR/Cargo.toml\"\n",
             encoding="utf-8",
         )
@@ -1105,7 +1160,7 @@ def build_task_project(task_id: str, proj_dir: Path) -> Path | None:
         (inputs / "AGENTS.md").write_text(
             "# AGENTS.md — Multi-File Node.js ESM Rules\n\n"
             "- Build a clean multi-module ESM package (`package.json` with `\"type\": \"module\"`, `src/index.js` + submodules) in `$KILN_ARTIFACTS/`.\n"
-            "- Zero external dependencies. Use `read_file`, `edit_file`, `js_eval`, or `bash`.\n"
+            "- Zero external dependencies.\n"
             "- Verify with `bash \"$KILN_INPUTS/checks/01_test_and_bench.sh\"`.\n",
             encoding="utf-8",
         )
@@ -1214,6 +1269,39 @@ def run_one(task: dict[str, Any], out_root: Path, args: argparse.Namespace) -> d
             extra_note = f"claude-code timeout ({args.max_wall_s}s)"
         if log_path.is_file():
             raw = log_path.read_text(encoding="utf-8", errors="replace")
+            seen_ids: set[str] = set()
+            res_c = 0
+            res_t = 0
+            for line in raw.splitlines():
+                line = line.strip()
+                if not line.startswith("{"):
+                    continue
+                try:
+                    ev = json.loads(line)
+                    if ev.get("type") == "result":
+                        u = ev.get("usage") or {}
+                        it = int(u.get("input_tokens") or 0) + int(u.get("cache_read_input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0)
+                        ot = int(u.get("output_tokens") or 0)
+                        res_c = max(res_c, ot)
+                        res_t = max(res_t, it + ot)
+                    elif ev.get("type") == "assistant":
+                        msg = ev.get("message") or {}
+                        mid = msg.get("id") or ""
+                        if mid and mid in seen_ids:
+                            continue
+                        if mid:
+                            seen_ids.add(mid)
+                        u = msg.get("usage") or {}
+                        if u:
+                            ot = int(u.get("output_tokens") or 0)
+                            it = int(u.get("input_tokens") or 0) + int(u.get("cache_read_input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0)
+                            comp_tok += ot
+                            tot_tok += it + ot
+                except Exception:
+                    pass
+            if res_c > 0:
+                comp_tok = res_c
+                tot_tok = max(tot_tok, res_t)
             for m in re.finditer(r"KILN_SCORE:\s*([0-9]+(?:\.[0-9]+)?)", raw):
                 dev_score = max(dev_score, float(m.group(1)))
     else:
@@ -1247,17 +1335,21 @@ def run_one(task: dict[str, Any], out_root: Path, args: argparse.Namespace) -> d
             try:
                 meta = json.loads(proc.stdout)
                 tot_tok = int(meta.get("total_tokens") or 0)
+                comp_tok = int(meta.get("total_completion_tokens") or 0)
                 dev_score = float(meta.get("best_score") or 0.0)
             except Exception:
                 pass
         except subprocess.TimeoutExpired:
             extra_note = f"outer timeout ({hard_timeout}s)"
-        for rf in (proj_dir / "runs").rglob("result.json"):
-            try:
-                rd = json.loads(rf.read_text(encoding="utf-8"))
-                comp_tok += int(rd.get("completion_tokens") or 0)
-            except Exception:
-                pass
+        if comp_tok == 0:
+            for rf in (proj_dir / "runs").rglob("result.json"):
+                try:
+                    rd = json.loads(rf.read_text(encoding="utf-8"))
+                    comp_tok += int(rd.get("completion_tokens") or 0)
+                    if tot_tok == 0:
+                        tot_tok += int(rd.get("total_tokens") or 0)
+                except Exception:
+                    pass
 
     wall_s = round(time.monotonic() - t0, 2)
     print(f"[{tid:20s}] done | dev={dev_score:7.2f} | {wall_s:6.1f}s | comp={comp_tok:>7,}", file=sys.stderr, flush=True)

@@ -111,7 +111,8 @@ impl LLMClient {
         let status = resp.status();
         let text = resp.text().await?;
         if !status.is_success() {
-            bail!("GET /models failed ({}): {}", status, &text[..text.len().min(400)]);
+            let preview: String = text.chars().take(400).collect();
+            bail!("GET /models failed ({}): {}", status, preview);
         }
         let val: Value = serde_json::from_str(&text)?;
         let mut ids: Vec<String> = val
@@ -172,11 +173,15 @@ impl LLMClient {
                     let body = resp.text().await.unwrap_or_default();
                     if status.is_success() {
                         let raw: Value = serde_json::from_str(&body)
-                            .map_err(|e| anyhow!("Invalid JSON from {}: {} ({})", url, e, &body[..body.len().min(300)]))?;
+                            .map_err(|e| {
+                                let p: String = body.chars().take(300).collect();
+                                anyhow!("Invalid JSON from {}: {} ({})", url, e, p)
+                            })?;
                         return parse_response(&raw, messages);
                     }
                     let code = status.as_u16();
-                    let err = anyhow!("HTTP {} from {}: {}", code, url, &body[..body.len().min(600)]);
+                    let p: String = body.chars().take(600).collect();
+                    let err = anyhow!("HTTP {} from {}: {}", code, url, p);
                     if matches!(code, 429 | 500 | 502 | 503 | 504) && attempt < self.max_retries {
                         last_err = Some(err);
                         backoff_sleep(attempt).await;
@@ -427,6 +432,10 @@ pub fn worker_tool_schemas() -> Value {
                         "replacement": {
                             "type": "string",
                             "description": "Replacement text."
+                        },
+                        "replace_all": {
+                            "type": "boolean",
+                            "description": "Replace every occurrence (default false: requires target to match uniquely)."
                         },
                         "edits": {
                             "type": "array",

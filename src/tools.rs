@@ -117,11 +117,16 @@ function files(dir = ENV.artifacts || ENV.work, maxFiles = 200) {
 
 function grep(pattern, dir = ENV.artifacts || ENV.work, maxHits = 80) {
   const root = resolvePath(dir);
-  const re = pattern instanceof RegExp ? pattern : new RegExp(String(pattern));
+  let re;
+  try { re = pattern instanceof RegExp ? pattern : new RegExp(String(pattern)); }
+  catch (e) { throw new Error(`invalid grep regex: ${e.message}`); }
   const hits = [];
   for (const rel of files(root, 400)) {
     if (hits.length >= maxHits) break;
     const fp = path.join(root, rel);
+    let st;
+    try { st = fs.statSync(fp); } catch { continue; }
+    if (st.size > 2 * 1024 * 1024) continue;
     let buf;
     try { buf = fs.readFileSync(fp); } catch { continue; }
     if (buf.subarray(0, 512).includes(0)) continue;
@@ -136,8 +141,9 @@ function grep(pattern, dir = ENV.artifacts || ENV.work, maxHits = 80) {
   return hits;
 }
 
-function sh(cmd, timeoutSec = 60) {
-  const r = cp.spawnSync('/bin/bash', ['-lc', String(cmd)], {
+function sh(cmd, timeoutSec = 60, cwd = undefined) {
+  const r = cp.spawnSync('/bin/bash', ['-c', String(cmd)], {
+    cwd,
     encoding: 'utf8',
     timeout: Math.max(1, Math.min(600, Number(timeoutSec) || 60)) * 1000,
     maxBuffer: 4 * 1024 * 1024,
@@ -150,25 +156,34 @@ function sh(cmd, timeoutSec = 60) {
 }
 
 function check(timeoutSec = 120) {
-  const checksDir = path.join(ENV.inputs, 'checks');
-  if (!fs.existsSync(checksDir)) return { passed: true, checks: [] };
-  const scripts = fs.readdirSync(checksDir)
-    .filter(f => !f.startsWith('.') && (f.endsWith('.sh') || f.endsWith('.py')))
-    .sort();
+  const dirs = [path.join(ENV.inputs, 'checks'), path.join(ENV.inputs, 'ratchet_checks')];
   const results = [];
   let allOk = true;
-  for (const name of scripts) {
-    const full = path.join(checksDir, name);
-    const r = sh(name.endsWith('.py') ? `python3 "${full}"` : `bash "${full}"`, timeoutSec);
-    const combined = (r.stdout + '\n' + r.stderr).trim();
-    let score = null;
-    for (const line of combined.split(/\r?\n/)) {
-      const m = line.trim().match(/^KILN_SCORE:\s*([+-]?\d+(?:\.\d+)?)/);
-      if (m) score = Number(m[1]);
+  for (const cdir of dirs) {
+    if (!fs.existsSync(cdir)) continue;
+    const scripts = fs.readdirSync(cdir)
+      .filter(f => !f.startsWith('.') && fs.statSync(path.join(cdir, f)).isFile())
+      .sort();
+    for (const name of scripts) {
+      const full = path.join(cdir, name);
+      const bin = name.endsWith('.py') ? 'python3' : '/bin/bash';
+      const r = cp.spawnSync(bin, [full], {
+        cwd: ENV.artifacts || ENV.work,
+        encoding: 'utf8',
+        timeout: Math.max(1, Math.min(600, Number(timeoutSec) || 120)) * 1000,
+        maxBuffer: 4 * 1024 * 1024,
+      });
+      const code = r.status === null ? 124 : r.status;
+      const combined = ((r.stdout || '') + '\n' + (r.stderr || '')).trim();
+      let score = null;
+      for (const line of combined.split(/\r?\n/)) {
+        const m = line.trim().match(/^KILN_SCORE:\s*([+-]?\d+(?:\.\d+)?)/);
+        if (m) score = Number(m[1]);
+      }
+      const ok = code === 0;
+      if (!ok) allOk = false;
+      results.push({ name, code, passed: ok, score, tail: combined.split(/\r?\n/).slice(-12).join('\n') });
     }
-    const ok = r.code === 0;
-    if (!ok) allOk = false;
-    results.push({ name, code: r.code, passed: ok, score, tail: combined.split(/\r?\n/).slice(-12).join('\n') });
   }
   return { passed: allOk, checks: results };
 }
@@ -230,10 +245,15 @@ fn resolve_host_path(
         return Err("empty path".to_string());
     }
     let p = PathBuf::from(&expanded);
+    let base_cwd = fs::read_to_string(work_dir.join(".kiln/cwd"))
+        .ok()
+        .map(|s| PathBuf::from(s.trim()))
+        .filter(|d| d.is_dir())
+        .unwrap_or_else(|| work_dir.to_path_buf());
     let abs = if p.is_absolute() {
         normalize_lexical(&p)
     } else {
-        normalize_lexical(&work_dir.join(&p))
+        normalize_lexical(&base_cwd.join(&p))
     };
 
     let mut allowed: Vec<PathBuf> = vec![
@@ -245,8 +265,6 @@ fn resolve_host_path(
         if let Some(cd) = champion_dir {
             allowed.push(fs::canonicalize(cd).unwrap_or_else(|_| cd.to_path_buf()));
         }
-        allowed.push(PathBuf::from("/tmp"));
-        allowed.push(PathBuf::from("/private/tmp"));
     }
 
     let check_target = if abs.exists() {
@@ -453,9 +471,15 @@ pub async fn exec_edit_file(
         }
     };
 
-    // Atomic validation: verify every target exists before applying any edit
+    let replace_all = args
+        .get("replace_all")
+        .and_then(|v| v.as_bool())
+        .unwrap_or(false);
+
+    // Atomic validation: verify every target exists (and is unique unless replace_all=true)
     for (i, (target, _)) in pairs.iter().enumerate() {
-        if !orig.contains(target.as_str()) {
+        let count = orig.matches(target.as_str()).count();
+        if count == 0 {
             let preview: String = target.chars().take(90).collect();
             return quick_err(
                 sb,
@@ -463,6 +487,20 @@ pub async fn exec_edit_file(
                 &format!(
                     "[error: edit #{} target not found verbatim in {} — target starts with {:?}. Use read_file to inspect exact lines.]",
                     i + 1,
+                    resolved.display(),
+                    preview
+                ),
+            );
+        }
+        if count > 1 && !replace_all {
+            let preview: String = target.chars().take(90).collect();
+            return quick_err(
+                sb,
+                &format!("edit_file {}", path_str),
+                &format!(
+                    "[error: edit #{} target matched {} times in {} (starts with {:?}). Include more surrounding lines to make it unique, or pass replace_all: true.]",
+                    i + 1,
+                    count,
                     resolved.display(),
                     preview
                 ),
@@ -649,9 +687,15 @@ fn collect_rel_files(root: &Path) -> BTreeSet<String> {
             if is_ignored_dir_name(name) {
                 continue;
             }
-            if p.is_dir() {
+            let Ok(meta) = fs::symlink_metadata(&p) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() {
+                continue;
+            }
+            if meta.is_dir() {
                 stack.push(p);
-            } else if p.is_file() {
+            } else if meta.is_file() {
                 if let Ok(rel) = p.strip_prefix(root) {
                     out.insert(rel.to_string_lossy().to_string());
                 }
@@ -673,9 +717,38 @@ pub fn three_way_merge(
     dst_dir: &Path,
 ) -> anyhow::Result<ThreeWayMergeReport> {
     copy_tree_cow(ours_dir, dst_dir)?;
+    // Purge stale compiled native artifacts so Composer always rebuilds fresh binaries!
+    for rel in collect_rel_files(dst_dir) {
+        let ext = Path::new(&rel)
+            .extension()
+            .and_then(|s| s.to_str())
+            .unwrap_or("")
+            .to_ascii_lowercase();
+        if matches!(ext.as_str(), "so" | "dylib" | "dll" | "o" | "a" | "pyc" | "pyo") {
+            let _ = fs::remove_file(dst_dir.join(&rel));
+        }
+    }
     let mut report = ThreeWayMergeReport::default();
 
     let their_files = collect_rel_files(theirs_dir);
+    let base_files = base_dir.map(collect_rel_files).unwrap_or_default();
+
+    // Propagate clean deletions made ONLY by Component B (ours untouched vs base, theirs deleted)
+    if let Some(bdir) = base_dir {
+        for rel in &base_files {
+            if !their_files.contains(rel) {
+                let p_ours = ours_dir.join(rel);
+                let p_base = bdir.join(rel);
+                if let (Ok(bo), Ok(bb)) = (fs::read(&p_ours), fs::read(&p_base)) {
+                    if bo == bb {
+                        let _ = fs::remove_file(dst_dir.join(rel));
+                        report.copied_disjoint.push(format!("(deleted) {}", rel));
+                    }
+                }
+            }
+        }
+    }
+
     for rel in their_files {
         let p_theirs = theirs_dir.join(&rel);
         let p_ours = ours_dir.join(&rel);
@@ -685,13 +758,19 @@ pub fn three_way_merge(
         let Ok(b_theirs) = fs::read(&p_theirs) else {
             continue;
         };
-        // Skip binary/compiled artifacts — let the Composer rebuild .so/.o cleanly
         if b_theirs.iter().take(512).any(|&b| b == 0) {
             continue;
         }
 
         if !p_ours.is_file() {
-            // Brand-new file added only in Component B!
+            // If file existed in base and Component B left it untouched, Component A deleted it -> do NOT resurrect!
+            if let Some(ref pb) = p_base {
+                if let Ok(b_base) = fs::read(pb) {
+                    if b_base == b_theirs {
+                        continue;
+                    }
+                }
+            }
             if let Some(par) = p_dst.parent() {
                 let _ = fs::create_dir_all(par);
             }
@@ -712,17 +791,14 @@ pub fn three_way_merge(
             if pb.is_file() {
                 if let Ok(b_base) = fs::read(pb) {
                     if b_theirs == b_base {
-                        // Only Component A edited this file -> keep A
                         continue;
                     }
                     if b_ours == b_base {
-                        // Only Component B edited this file -> take B cleanly!
                         if fs::write(&p_dst, &b_theirs).is_ok() {
                             report.copied_disjoint.push(rel);
                         }
                         continue;
                     }
-                    // Both A and B edited this file -> try clean `git merge-file -p`
                     if let Ok(out) = Command::new("git")
                         .env("GIT_CONFIG_NOSYSTEM", "1")
                         .env("GIT_CONFIG_GLOBAL", "/dev/null")
@@ -732,7 +808,7 @@ pub fn three_way_merge(
                         .arg(&p_theirs)
                         .output()
                     {
-                        if out.status.success() && !out.stdout.is_empty() {
+                        if out.status.success() {
                             if fs::write(&p_dst, &out.stdout).is_ok() {
                                 report.clean_merged.push(rel);
                                 continue;

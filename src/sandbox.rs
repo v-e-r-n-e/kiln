@@ -241,12 +241,15 @@ fn copy_dir_recursive(src: &Path, dst: &Path) -> Result<()> {
 }
 
 pub fn make_writable_tree(path: &Path) {
-    if !path.exists() {
+    if fs::symlink_metadata(path).is_err() {
         return;
     }
     let mut stack = vec![path.to_path_buf()];
     while let Some(cur) = stack.pop() {
-        if let Ok(meta) = fs::metadata(&cur) {
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                continue;
+            }
             let mut perms = meta.permissions();
             perms.set_mode(perms.mode() | 0o200);
             let _ = fs::set_permissions(&cur, perms);
@@ -265,7 +268,10 @@ fn lock_readonly_tree(path: &Path) {
     let mut dirs = Vec::new();
     let mut stack = vec![path.to_path_buf()];
     while let Some(cur) = stack.pop() {
-        if let Ok(meta) = fs::metadata(&cur) {
+        if let Ok(meta) = fs::symlink_metadata(&cur) {
+            if meta.file_type().is_symlink() {
+                continue;
+            }
             if meta.is_dir() {
                 dirs.push(cur.clone());
                 if let Ok(rd) = fs::read_dir(&cur) {
@@ -281,7 +287,10 @@ fn lock_readonly_tree(path: &Path) {
         }
     }
     for d in dirs.into_iter().rev() {
-        if let Ok(meta) = fs::metadata(&d) {
+        if let Ok(meta) = fs::symlink_metadata(&d) {
+            if meta.file_type().is_symlink() {
+                continue;
+            }
             let mut perms = meta.permissions();
             perms.set_mode(perms.mode() & !0o222);
             let _ = fs::set_permissions(&d, perms);
@@ -316,11 +325,11 @@ pub fn truncate_and_spill(
         return (raw_output.to_string(), false, total_lines, total_bytes);
     }
 
-    let half_lines = (max_lines / 2).max(10);
-    let mut combined = if total_lines > max_lines {
+    let half_lines = (max_lines / 2).max(1).min(total_lines / 2);
+    let mut combined = if total_lines > max_lines && half_lines > 0 {
         let head = lines[..half_lines].join("\n");
         let tail = lines[total_lines - half_lines..].join("\n");
-        let omitted = total_lines - (2 * half_lines);
+        let omitted = total_lines.saturating_sub(2 * half_lines);
         format!(
             "{}\n... [truncated {} lines ({} total, {} bytes); full output saved at {}] ...\n{}",
             head, omitted, total_lines, total_bytes, spill_visible_path, tail
@@ -696,8 +705,18 @@ impl Sandbox {
         if let Some(ref csrc) = self.host_champion_src {
             lines.push(format!("(deny file-write* (subpath \"{}\"))", esc(csrc)));
         }
+        if let Ok(real_home) = std::env::var("HOME") {
+            for secret_dir in [".ssh", ".aws", ".gnupg", ".config/gh", ".kube"] {
+                let sp = Path::new(&real_home).join(secret_dir);
+                if sp.exists() {
+                    lines.push(format!("(deny file-read* (subpath \"{}\"))", esc(&sp)));
+                }
+            }
+        }
         if !self.cfg.allow_network {
             lines.push("(deny network*)".to_string());
+            lines.push("(allow network* (local ip \"localhost:*\"))".to_string());
+            lines.push("(allow network* (remote ip \"localhost:*\"))".to_string());
             if let Some(ref sock) = self.host_mcp_socket {
                 lines.push(format!(
                     "(allow network-outbound (remote unix-socket (path-literal \"{}\")))",
@@ -780,6 +799,20 @@ impl Sandbox {
             }
             for (k, v) in NONINTERACTIVE_ENV {
                 c.env(k, v);
+            }
+            if let Ok(real_home) = std::env::var("HOME") {
+                if std::env::var_os("CARGO_HOME").is_none() {
+                    let ch = Path::new(&real_home).join(".cargo");
+                    if ch.is_dir() {
+                        c.env("CARGO_HOME", ch);
+                    }
+                }
+                if std::env::var_os("RUSTUP_HOME").is_none() {
+                    let rh = Path::new(&real_home).join(".rustup");
+                    if rh.is_dir() {
+                        c.env("RUSTUP_HOME", rh);
+                    }
+                }
             }
             c.env("HOME", &self.host_tmp);
             c.env("TMPDIR", &self.host_tmp);
@@ -873,7 +906,22 @@ impl Sandbox {
             ]);
             c
         } else {
-            let mut c = if rel_name.ends_with(".py") {
+            let mut c = if self.backend == "seatbelt" {
+                let mut sc = Command::new("/usr/bin/sandbox-exec");
+                sc.args([
+                    "-f",
+                    self.seatbelt_profile
+                        .as_deref()
+                        .and_then(|p| p.to_str())
+                        .unwrap_or(""),
+                ]);
+                if rel_name.ends_with(".py") {
+                    sc.arg("python3").arg(host_check_path);
+                } else {
+                    sc.arg("/bin/bash").arg(host_check_path);
+                }
+                sc
+            } else if rel_name.ends_with(".py") {
                 let mut pc = Command::new("python3");
                 pc.arg(host_check_path);
                 pc
@@ -891,6 +939,21 @@ impl Sandbox {
             for (k, v) in NONINTERACTIVE_ENV {
                 c.env(k, v);
             }
+            if let Ok(real_home) = std::env::var("HOME") {
+                if std::env::var_os("CARGO_HOME").is_none() {
+                    let ch = Path::new(&real_home).join(".cargo");
+                    if ch.is_dir() {
+                        c.env("CARGO_HOME", ch);
+                    }
+                }
+                if std::env::var_os("RUSTUP_HOME").is_none() {
+                    let rh = Path::new(&real_home).join(".rustup");
+                    if rh.is_dir() {
+                        c.env("RUSTUP_HOME", rh);
+                    }
+                }
+            }
+            c.env("HOME", &self.host_tmp);
             c.env("KILN_INPUTS", &self.host_inputs);
             c.env("KILN_WORK", &self.host_work);
             c.env("KILN_ARTIFACTS", &self.host_artifacts);
@@ -968,8 +1031,20 @@ async fn run_child_with_timeout(mut cmd: Command, timeout: Duration) -> (i32, St
 
     match tokio::time::timeout(timeout, child.wait()).await {
         Ok(Ok(status)) => {
-            let out_b = read_out.await.unwrap_or_default();
-            let err_b = read_err.await.unwrap_or_default();
+            // Bound pipe drain so background daemons holding stdout/stderr open can NEVER deadlock exec_slots!
+            let drain = Duration::from_millis(500);
+            let out_res = tokio::time::timeout(drain, read_out).await;
+            let err_res = tokio::time::timeout(drain, read_err).await;
+            if out_res.is_err() || err_res.is_err() {
+                if let Some(p) = pid {
+                    unsafe {
+                        libc::killpg(p as libc::pid_t, libc::SIGTERM);
+                        libc::killpg(p as libc::pid_t, libc::SIGKILL);
+                    }
+                }
+            }
+            let out_b = out_res.ok().and_then(|r| r.ok()).unwrap_or_default();
+            let err_b = err_res.ok().and_then(|r| r.ok()).unwrap_or_default();
             let mut combined = String::from_utf8_lossy(&out_b).into_owned();
             if !err_b.is_empty() {
                 if !combined.is_empty() && !combined.ends_with('\n') {

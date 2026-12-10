@@ -311,34 +311,36 @@ pub fn collect_artifact_snapshot(artifacts_dir: &Path, max_total_chars: usize) -
     chunks.join("\n\n")
 }
 
-fn build_system_prompt(sb: &Sandbox, live_workspace: bool) -> String {
+/// Static system prompt using `$KILN_*` env vars (zero per-ant host paths!) so ALL parallel ants
+/// share 100% of their KV-cache prefix on local inference servers (vLLM / Flare / SGLang).
+fn build_system_prompt(_sb: &Sandbox, live_workspace: bool) -> String {
     let tool_guide = "Tools available inside your OS sandbox:\n\
         - `read_file(path, start_line?, end_line?)`: fast line-numbered file reads (supports $KILN_ARTIFACTS, $KILN_INPUTS, $KILN_WORK, $KILN_CHAMPION).\n\
-        - `edit_file(path, target, replacement | edits)`: atomic exact-match search/replace — prefer this over rewriting whole files via heredoc.\n\
+        - `edit_file(path, target, replacement | edits, replace_all?)`: atomic exact-match search/replace (requires unique target unless replace_all=true) — prefer this over rewriting whole files via heredoc.\n\
         - `js_eval(code, timeout_sec?)`: Code Mode (Node.js) with prewired `kiln` SDK (`kiln.read`, `kiln.write`, `kiln.edit`, `kiln.files`, `kiln.grep`, `kiln.sh`, `kiln.check`, `kiln.mcp`) to batch multi-file search/edit/check loops in 1 turn without flooding context.\n\
         - `bash(script, timeout_sec?)`: multi-line bash scripts (compilers, tests, git, profilers).";
     if live_workspace {
         format!(
             "You are an autonomous software/systems engineer inside a live Linux container. There is no human to chat with.\n\
-             - Task spec (READ-ONLY): {}/spec.md\n\
-             - Scratch space: {}\n\n\
+             - Task spec (READ-ONLY): $KILN_INPUTS/spec.md\n\
+             - Scratch space: $KILN_WORK\n\n\
              {}\n\n\
-             Goal: satisfy {}/spec.md directly inside the live container filesystem (e.g. /app or the paths named in the task). \
+             Goal: satisfy $KILN_INPUTS/spec.md directly inside the live container filesystem (e.g. /app or the paths named in the task). \
              Compile scratch binaries/tests in /tmp so you never leave untracked debris in the task directory. \
              Verify every requirement thoroughly, then stop calling tools immediately when complete.",
-            sb.inputs_path, sb.work_path, tool_guide, sb.inputs_path
+            tool_guide
         )
     } else {
         format!(
             "You are an autonomous worker inside an isolated OS sandbox. There is no human to chat with.\n\
-             - Inputs (READ-ONLY): {}\n\
-             - Workspace (read-write): {}\n\
-             - Deliverables (read-write): {}\n\n\
+             - Inputs (READ-ONLY): $KILN_INPUTS\n\
+             - Workspace (read-write): $KILN_WORK\n\
+             - Deliverables (read-write): $KILN_ARTIFACTS\n\n\
              {}\n\n\
-             Goal: satisfy {}/spec.md and pass all executable checks in {}/checks (and ratchet_checks if present). \
-             Place final deliverables in {}.\n\
+             Goal: satisfy $KILN_INPUTS/spec.md and pass all executable checks in $KILN_INPUTS/checks (and ratchet_checks if present). \
+             Place final deliverables in $KILN_ARTIFACTS.\n\
              Keep outputs focused. Stop calling tools only when deliverables are complete and verified.",
-            sb.inputs_path, sb.work_path, sb.artifacts_path, tool_guide, sb.inputs_path, sb.inputs_path, sb.artifacts_path
+            tool_guide
         )
     }
 }
@@ -820,7 +822,7 @@ pub async fn run_single_with_ref(
                             cmd_history.push(format!("js_eval {}  # exit {}", preview, r.exit_code));
                             r
                         }
-                        _ => {
+                        "bash" => {
                             let (cmd, timeout_override) = extract_bash_args(&tc.arguments);
                             if cmd.is_empty() {
                                 ExecResult {
@@ -848,6 +850,21 @@ pub async fn run_single_with_ref(
                                 r
                             }
                         }
+                        other => ExecResult {
+                            command: other.to_string(),
+                            exit_code: 2,
+                            output: format!(
+                                "[error: unknown tool '{}'. Valid tools are: bash, read_file, edit_file, js_eval.]",
+                                other
+                            ),
+                            truncated: false,
+                            total_lines: 1,
+                            total_bytes: 80,
+                            spill_path: String::new(),
+                            cwd: sb.work_path.clone(),
+                            duration_s: 0.0,
+                            timed_out: false,
+                        },
                     };
 
                     if res.exit_code != 0 {
@@ -941,7 +958,7 @@ pub async fn run_single_with_ref(
                         .to_string(),
                     );
 
-                    if repeated_err_count >= 3 || consecutive_failures >= 8 {
+                    if epoch < config.max_epochs && (repeated_err_count >= 3 || consecutive_failures >= 8) {
                         tunneling_reset = true;
                         let tail: String = res
                             .output

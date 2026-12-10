@@ -134,6 +134,8 @@ fn default_true() -> bool {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ExperimentEntry {
     pub ant_id: String,
+    #[serde(default)]
+    pub species_id: String,
     pub kind: String,
     pub lineage: String,
     pub subtask: Option<String>,
@@ -227,6 +229,8 @@ pub struct EvolveSummary {
     pub accepted_mutations: usize,
     pub duration_s: f64,
     pub total_tokens: u64,
+    #[serde(default)]
+    pub total_completion_tokens: u64,
     pub best_niche: Option<String>,
     pub best_ant_id: Option<String>,
     #[serde(default)]
@@ -257,6 +261,8 @@ struct SharedState {
     completed_count: usize,
     accepted_count: usize,
     total_tokens: u64,
+    total_completion_tokens: u64,
+    tabula_attempts: usize,
     next_raiser_at: usize,
     macro_pass_num: usize,
     detected_opt_mode: bool,
@@ -559,14 +565,29 @@ fn format_experiment_line(e: &ExperimentEntry) -> String {
 }
 
 fn render_lab_notebook_prompt(experiments: &[ExperimentEntry], max_chars: usize) -> String {
-    if experiments.is_empty() {
+    render_lab_notebook_for_species(experiments, None, max_chars)
+}
+
+/// Render an isolated per-species lab notebook when `species_filter` is Some(sp_id)
+/// so Species B/C nurseries NEVER get polluted by Species A's implementation details!
+fn render_lab_notebook_for_species(
+    experiments: &[ExperimentEntry],
+    species_filter: Option<&str>,
+    max_chars: usize,
+) -> String {
+    let filtered: Vec<&ExperimentEntry> = match species_filter {
+        Some(sp) if !sp.is_empty() => experiments.iter().filter(|e| e.species_id == sp).collect(),
+        _ => experiments.iter().collect(),
+    };
+    if filtered.is_empty() {
         return String::new();
     }
     let mut lines: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
-    let mut top: Vec<&ExperimentEntry> = experiments
+    let mut top: Vec<&ExperimentEntry> = filtered
         .iter()
+        .copied()
         .filter(|e| e.accepted || e.score.is_some())
         .collect();
     top.sort_by(|a, b| {
@@ -576,7 +597,7 @@ fn render_lab_notebook_prompt(experiments: &[ExperimentEntry], max_chars: usize)
             .unwrap_or(std::cmp::Ordering::Equal)
     });
     if !top.is_empty() {
-        lines.push("### Top Archive Winners".to_string());
+        lines.push("### Top Species Winners".to_string());
         for e in top.into_iter().take(5) {
             seen.insert(e.ant_id.clone());
             lines.push(format_experiment_line(e));
@@ -584,15 +605,15 @@ fn render_lab_notebook_prompt(experiments: &[ExperimentEntry], max_chars: usize)
     }
 
     lines.push("### Recent Experiments & Dead Ends (DO NOT repeat failed approaches)".to_string());
-    let start = experiments.len().saturating_sub(12);
-    for e in &experiments[start..] {
+    let start = filtered.len().saturating_sub(12);
+    for e in &filtered[start..] {
         if !seen.contains(&e.ant_id) {
             lines.push(format_experiment_line(e));
         }
     }
 
     let mut out = format!(
-        "\n## Shared Lab Notebook (EXPERIMENTS.md)\n{}\n",
+        "\n## Species Lab Notebook (EXPERIMENTS.md)\n{}\n",
         lines.join("\n")
     );
     if out.len() > max_chars {
@@ -769,7 +790,7 @@ async fn run_paradigm_breeder(
     is_opt_mode: bool,
     anchor: &str,
     quiet: bool,
-) -> (Vec<(String, String)>, String, u64) {
+) -> (Vec<(String, String)>, String, u64, u64) {
     let work_dir = breeder_root.join("work");
     let dummy_arts = breeder_root.join("artifacts");
     let _ = fs::create_dir_all(&work_dir);
@@ -788,10 +809,11 @@ async fn run_paradigm_breeder(
         None,
     ) {
         Ok(s) => s,
-        Err(_) => return (Vec::new(), String::new(), 0),
+        Err(_) => return (Vec::new(), String::new(), 0, 0),
     };
 
     let mut total_toks = 0u64;
+    let mut comp_toks = 0u64;
     let mut last_content = String::new();
     let max_turns = 4usize;
     let start = Instant::now();
@@ -845,6 +867,7 @@ async fn run_paradigm_breeder(
             }
             let resp = llm.chat(&messages, Some(&tools), Some(0.4)).await?;
             total_toks += resp.total_tokens;
+            comp_toks += resp.completion_tokens;
             last_content = resp.content.clone();
             messages.push(resp.raw_message.clone());
             if resp.tool_calls.is_empty() {
@@ -887,6 +910,7 @@ async fn run_paradigm_breeder(
             }));
             if let Ok(synth) = llm.chat(&messages, None, Some(0.4)).await {
                 total_toks += synth.total_tokens;
+                comp_toks += synth.completion_tokens;
                 last_content = synth.content.clone();
                 let _ = fs::write(work_dir.join("paradigms.json"), &synth.content);
             }
@@ -913,7 +937,7 @@ async fn run_paradigm_breeder(
         let names: Vec<&str> = paradigms.iter().map(|(n, _)| n.as_str()).collect();
         eprintln!("[paradigm-breeder] bred {} orthogonal clean-room species: {}", paradigms.len(), names.join(", "));
     }
-    (paradigms, sci, total_toks)
+    (paradigms, sci, total_toks, comp_toks)
 }
 
 /// Bash-Enabled Macro Profiler (`v0.5`):
@@ -935,7 +959,7 @@ async fn run_macro_profiler(
     is_opt_mode: bool,
     anchor: &str,
     quiet: bool,
-) -> (Vec<SubTask>, String, u64) {
+) -> (Vec<SubTask>, String, u64, u64) {
     let subtask_budget = wave_budget.max(2);
     let work_dir = profiler_root.join("work");
     let dummy_arts = profiler_root.join("artifacts");
@@ -956,10 +980,11 @@ async fn run_macro_profiler(
         None,
     ) {
         Ok(s) => s,
-        Err(_) => return (Vec::new(), String::new(), 0),
+        Err(_) => return (Vec::new(), String::new(), 0, 0),
     };
 
     let mut total_toks = 0u64;
+    let mut comp_toks = 0u64;
     let mut last_content = String::new();
     let max_turns: usize = 8;
     let start = Instant::now();
@@ -1015,6 +1040,7 @@ async fn run_macro_profiler(
             }
             let resp = llm.chat(&messages, Some(&tools), Some(0.2)).await?;
             total_toks += resp.total_tokens;
+            comp_toks += resp.completion_tokens;
             last_content = resp.content.clone();
             messages.push(resp.raw_message.clone());
 
@@ -1095,6 +1121,7 @@ async fn run_macro_profiler(
             }));
             if let Ok(synth) = llm.chat(&messages, None, Some(0.2)).await {
                 total_toks += synth.total_tokens;
+                comp_toks += synth.completion_tokens;
                 last_content = synth.content.clone();
                 let _ = fs::write(work_dir.join("subtasks.json"), &synth.content);
                 // Extract profile_summary if profile.md wasn't written either
@@ -1170,7 +1197,7 @@ async fn run_macro_profiler(
     let raw_subtasks = fs::read_to_string(work_dir.join("subtasks.json"))
         .unwrap_or_else(|_| last_content);
     let subtasks = parse_subtasks_json(&raw_subtasks, subtask_budget, shared_micro_dir);
-    (subtasks, profile_md, total_toks)
+    (subtasks, profile_md, total_toks, comp_toks)
 }
 
 pub fn render_evolve_table(summary: &EvolveSummary) -> String {
@@ -1617,6 +1644,8 @@ pub async fn run_evolve(
         completed_count: 0,
         accepted_count: 0,
         total_tokens: 0,
+        total_completion_tokens: 0,
+        tabula_attempts: 0,
         next_raiser_at: if raiser_every > 0 { raiser_every } else { usize::MAX },
         macro_pass_num: 0,
         detected_opt_mode: initial_opt_mode,
@@ -1729,9 +1758,10 @@ pub async fn run_evolve(
                      ## YOUR MISSION\n\
                      Existing branches have plateaued. Invent a **fundamentally different** or **5x-10x simpler** algorithm, mathematical formulation, \
                      or architecture from first principles! Do not worry if v1 is slightly rough — this new species gets its own protected nursery \
-                     of children to profile and optimize it. Verify all checks pass before stopping.{}",
+                     of children to profile and optimize it. Verify all checks pass before stopping.{}{}",
                     ant_id,
                     species_brief,
+                    critique,
                     note_footer
                 ),
                 "distill" => {
@@ -1992,6 +2022,7 @@ pub async fn run_evolve(
             {
                 let mut g = st_arc.lock().await;
                 g.total_tokens += summary.total_tokens;
+                g.total_completion_tokens += summary.completion_tokens;
                 g.completed_count += 1;
                 if summary.score.is_some() {
                     g.detected_opt_mode = true;
@@ -2001,10 +2032,12 @@ pub async fn run_evolve(
                 let mut beat_global = false;
                 let mut saved_dst: Option<PathBuf> = None;
 
-                // Update global archive (and accept Pareto-simpler distill wins cleanly into compact niche!)
+                // Update global archive: Pareto distill wins go into dedicated `distill:<size>` niche
+                // so they NEVER clobber a 100%-score resident in the same size bucket!
                 let mut entry_opt: Option<ArchiveEntry> = None;
+                let mut is_pareto_distill_win = false;
                 if hard_ok {
-                    let is_pareto_distill_win = kind == "distill"
+                    is_pareto_distill_win = kind == "distill"
                         && parent_a.as_ref().map(|p| {
                             let smaller = bytes * 4 <= p.artifact_bytes * 3; // >=25% code reduction
                             let score_kept = match (summary.score, p.score) {
@@ -2013,15 +2046,19 @@ pub async fn run_evolve(
                             };
                             smaller && score_kept
                         }).unwrap_or(false);
-                    let beats = is_pareto_distill_win
-                        || match g.archive.get(&niche) {
-                            None => true,
-                            Some(inc) => {
-                                let new_k = fitness_key(summary.checks_passed, summary.score, check_time_s, gen);
-                                let old_k = fitness_key(inc.checks_passed, inc.score, inc.check_time_s, inc.generation);
-                                new_k > old_k
-                            }
-                        };
+                    let target_niche = if is_pareto_distill_win {
+                        format!("distill:{}", sb_name)
+                    } else {
+                        niche.clone()
+                    };
+                    let beats = match g.archive.get(&target_niche) {
+                        None => true,
+                        Some(inc) => {
+                            let new_k = fitness_key(summary.checks_passed, summary.score, check_time_s, gen);
+                            let old_k = fitness_key(inc.checks_passed, inc.score, inc.check_time_s, inc.generation);
+                            new_k > old_k || (is_pareto_distill_win && bytes < inc.artifact_bytes && summary.score.unwrap_or(0.0) >= inc.score.unwrap_or(0.0) * 0.98)
+                        }
+                    };
                     let dst = adir_root.join(&ant_id).join("artifacts");
                     if beats && copy_tree_cow(&art_dir, &dst).is_ok() {
                         accepted = true;
@@ -2035,8 +2072,8 @@ pub async fn run_evolve(
                             beat_global = true;
                         }
                         let ent = ArchiveEntry {
-                            niche: niche.clone(),
-                            lineage: lineage_name.to_string(),
+                            niche: target_niche.clone(),
+                            lineage: if is_pareto_distill_win { "distill".to_string() } else { lineage_name.to_string() },
                             size_bucket: sb_name.to_string(),
                             ant_id: ant_id.clone(),
                             generation: gen,
@@ -2050,7 +2087,7 @@ pub async fn run_evolve(
                             parent_b: parent_b.as_ref().map(|p| p.ant_id.clone()),
                         };
                         entry_opt = Some(ent.clone());
-                        g.archive.insert(niche.clone(), ent);
+                        g.archive.insert(target_niche.clone(), ent);
                         if promote_incremental {
                             if let Some(top) = best_resident(&g.archive) {
                                 if top.ant_id == ant_id {
@@ -2078,7 +2115,7 @@ pub async fn run_evolve(
                                 sp_id,
                                 kind,
                                 st_tag,
-                                niche,
+                                target_niche,
                                 summary.checks_passed,
                                 summary.checks_total,
                                 sc,
@@ -2087,7 +2124,6 @@ pub async fn run_evolve(
                             );
                         }
                     } else if hard_ok {
-                        // Even if a different species holds the global niche, save this species's own passing artifact!
                         if copy_tree_cow(&art_dir, &dst).is_ok() {
                             saved_dst = Some(dst.clone());
                             entry_opt = Some(ArchiveEntry {
@@ -2109,19 +2145,25 @@ pub async fn run_evolve(
                     }
                 }
 
-                // Update THIS Species's own champion, thesis, and subtasks (isolated from other species!)
+                // Update THIS Species's own champion (including Pareto-simpler `distill` wins so simpler code feeds next wave!)
                 let mut sp_subtasks_snap: Vec<SubTask> = Vec::new();
+                let sp_id_str = g
+                    .species
+                    .get(sp_idx)
+                    .map(|s| s.id.clone())
+                    .unwrap_or_default();
                 if let Some(sp) = g.species.get_mut(sp_idx) {
                     sp.ants_spent += 1;
                     if let Some(ref ent) = entry_opt {
-                        let beats_sp = match &sp.champion {
-                            None => true,
-                            Some(cur) => {
-                                let nk = fitness_key(ent.checks_passed, ent.score, ent.check_time_s, ent.generation);
-                                let ok = fitness_key(cur.checks_passed, cur.score, cur.check_time_s, cur.generation);
-                                nk > ok
-                            }
-                        };
+                        let beats_sp = is_pareto_distill_win
+                            || match &sp.champion {
+                                None => true,
+                                Some(cur) => {
+                                    let nk = fitness_key(ent.checks_passed, ent.score, ent.check_time_s, ent.generation);
+                                    let ok = fitness_key(cur.checks_passed, cur.score, cur.check_time_s, cur.generation);
+                                    nk > ok
+                                }
+                            };
                         if beats_sp {
                             sp.champion = Some(ent.clone());
                             if !exp_note.is_empty() {
@@ -2169,6 +2211,7 @@ pub async fn run_evolve(
 
                 g.experiments.push(ExperimentEntry {
                     ant_id: ant_id.clone(),
+                    species_id: sp_id_str,
                     kind: kind.to_string(),
                     lineage: lineage_name.to_string(),
                     subtask: assigned_slug.clone(),
@@ -2249,7 +2292,7 @@ pub async fn run_evolve(
             let mut paradigms: Vec<(String, String)> = Vec::new();
             if !bred_initial && total_ants >= 6 && seed_n >= 2 {
                 bred_initial = true;
-                let (bred, sci_notes, btoks) = run_paradigm_breeder(
+                let (bred, sci_notes, btoks, bctoks) = run_paradigm_breeder(
                     &raiser_llm,
                     &inputs_dir,
                     &batch_dir.join("paradigm-breeder"),
@@ -2263,6 +2306,7 @@ pub async fn run_evolve(
                 .await;
                 let mut g = state.lock().await;
                 g.total_tokens += btoks;
+                g.total_completion_tokens += bctoks;
                 if !sci_notes.is_empty() {
                     g.scientist_notes = sci_notes.clone();
                     let _ = fs::write(batch_dir.join("scientist.md"), &sci_notes);
@@ -2359,7 +2403,7 @@ pub async fn run_evolve(
         }
 
         // Step 1: Immediate 3-Way Compose inside ANY living species with 2 orthogonal subtask winners!
-        let compose_job: Option<AntJob> = {
+        let compose_job: Option<(Option<String>, AntJob)> = {
             let mut g = state.lock().await;
             let mut found: Option<(usize, SubTask, SubTask)> = None;
             for sp_i in 0..g.species.len() {
@@ -2427,68 +2471,76 @@ pub async fn run_evolve(
                         parent_a: None,
                         parent_b: None,
                     });
-                let base_dir_str = st_a
-                    .base_artifacts_dir
-                    .as_deref()
-                    .or(st_b.base_artifacts_dir.as_deref());
-                let premerge_dir = batch_dir.join(format!("ant-{:04}", idx)).join("premerge");
-                let (seed_override, merge_note) = match three_way_merge(
-                    base_dir_str.map(Path::new),
+                // Only pass base_dir to three_way_merge if BOTH subtasks actually share the exact same base!
+                let shared_base = match (&st_a.base_artifacts_dir, &st_b.base_artifacts_dir) {
+                    (Some(a), Some(b)) if a == b => Some(a.clone()),
+                    _ => None,
+                };
+                let sp_id_c = g.species[sp_i].id.clone();
+                if !quiet {
+                    eprintln!(
+                        "[evolve] COMPOSING {} ant-{:04}: {} ({}) + {} ({})",
+                        sp_id_c, idx, st_a.slug, pa.ant_id, st_b.slug, pb.ant_id
+                    );
+                }
+                let sp_nb = render_lab_notebook_for_species(&g.experiments, Some(&sp_id_c), 2800);
+                (
+                    shared_base,
+                    AntJob {
+                        idx,
+                        species_idx: sp_i,
+                        kind: "compose",
+                        lineage_name: lname,
+                        lineage_guide: lguide,
+                        species_brief: g.species[sp_i].paradigm_brief.clone(),
+                        synth_theses: String::new(),
+                        assigned_subtask: None,
+                        compose_pair: Some((st_a, st_b)),
+                        parent_a: Some(pa),
+                        parent_b: Some(pb),
+                        seed_override: None,
+                        merge_note: String::new(),
+                        active_checks: g.ratchet_checks.clone(),
+                        critique: g.latest_critique.clone(),
+                        profile_md: g.species[sp_i].profile_md.clone(),
+                        notebook: sp_nb,
+                    },
+                )
+            })
+        };
+        if let Some((shared_base, mut job)) = compose_job {
+            // Run 3-way merge AFTER releasing state lock!
+            if let (Some(ref pa), Some(ref pb)) = (&job.parent_a, &job.parent_b) {
+                let premerge_dir = batch_dir.join(format!("ant-{:04}", job.idx)).join("premerge");
+                if let Ok(rep) = three_way_merge(
+                    shared_base.as_deref().map(Path::new),
                     Path::new(&pa.artifacts_dir),
                     Path::new(&pb.artifacts_dir),
                     &premerge_dir,
                 ) {
-                    Ok(rep) => {
-                        let brief = rep.format_brief();
-                        if !quiet && (!rep.copied_disjoint.is_empty() || !rep.clean_merged.is_empty()) {
-                            eprintln!(
-                                "[evolve] 3-way pre-merge ant-{:04}: {} disjoint, {} git-merged, {} conflicts",
-                                idx,
-                                rep.copied_disjoint.len(),
-                                rep.clean_merged.len(),
-                                rep.conflicts.len()
-                            );
-                        }
-                        (Some(premerge_dir), brief)
+                    let brief = rep.format_brief();
+                    if !quiet && (!rep.copied_disjoint.is_empty() || !rep.clean_merged.is_empty()) {
+                        eprintln!(
+                            "[evolve] 3-way pre-merge ant-{:04}: {} disjoint, {} git-merged, {} conflicts",
+                            job.idx,
+                            rep.copied_disjoint.len(),
+                            rep.clean_merged.len(),
+                            rep.conflicts.len()
+                        );
                     }
-                    Err(_) => (None, String::new()),
-                };
-                if !quiet {
-                    eprintln!(
-                        "[evolve] COMPOSING {} ant-{:04}: {} ({}) + {} ({})",
-                        g.species[sp_i].id, idx, st_a.slug, pa.ant_id, st_b.slug, pb.ant_id
-                    );
+                    job.seed_override = Some(premerge_dir);
+                    job.merge_note = brief;
                 }
-                AntJob {
-                    idx,
-                    species_idx: sp_i,
-                    kind: "compose",
-                    lineage_name: lname,
-                    lineage_guide: lguide,
-                    species_brief: g.species[sp_i].paradigm_brief.clone(),
-                    synth_theses: String::new(),
-                    assigned_subtask: None,
-                    compose_pair: Some((st_a, st_b)),
-                    parent_a: Some(pa),
-                    parent_b: Some(pb),
-                    seed_override,
-                    merge_note,
-                    active_checks: g.ratchet_checks.clone(),
-                    critique: g.latest_critique.clone(),
-                    profile_md: g.species[sp_i].profile_md.clone(),
-                    notebook: render_lab_notebook_prompt(&g.experiments, 2800),
-                }
-            })
-        };
-        if let Some(job) = compose_job {
+            }
             if let Ok(Some(bk)) = spawn_job(job).await {
                 sample_backend = bk;
             }
             continue;
         }
 
-        // Step 2 (Replace): If all living species plateaued & enough ants remain for a nursery,
-        // retire the slowest stalled species and birth a brand-new TABULA RASA clean-room species!
+        // Step 2 (Replace): Once nurseries finish, if ANY living non-top species stalled & rem >= 4
+        // (capped at 2 Tabula Rasa births so failed seeds never cascade-retire living species),
+        // retire the slowest non-top stalled species and birth a fresh TABULA RASA clean-room species!
         let rem = total_ants - next_idx + 1;
         let tabula_job: Option<AntJob> = {
             let mut g = state.lock().await;
@@ -2500,20 +2552,36 @@ pub async fn run_evolve(
                 .map(|(i, _)| i)
                 .collect();
             let any_nursery = living.iter().any(|&i| g.species[i].nursery_waves_left > 0);
-            let all_stalled = !living.is_empty() && living.iter().all(|&i| g.species[i].waves_without_gain >= 1);
-            if !any_nursery && all_stalled && rem >= 4 {
-                // Retire the lowest-velocity stalled species (its champion stays safe in archive forever!)
-                if living.len() >= 2 {
-                    if let Some(&worst_i) = living.iter().min_by(|&&a, &&b| {
-                        g.species[a]
-                            .velocity
-                            .partial_cmp(&g.species[b].velocity)
-                            .unwrap_or(std::cmp::Ordering::Equal)
-                    }) {
+            let global_top_sp = living
+                .iter()
+                .copied()
+                .max_by(|&a, &b| {
+                    let sa = g.species[a].champion.as_ref().and_then(|c| c.score).unwrap_or(f64::NEG_INFINITY);
+                    let sb = g.species[b].champion.as_ref().and_then(|c| c.score).unwrap_or(f64::NEG_INFINITY);
+                    sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
+                });
+            let stalled: Vec<usize> = living
+                .iter()
+                .copied()
+                .filter(|&i| g.species[i].waves_without_gain >= 1)
+                .collect();
+            if !any_nursery && !stalled.is_empty() && rem >= 4 && g.tabula_attempts < 2 {
+                g.tabula_attempts += 1;
+                // Retire the weakest stalled species (NEVER retire the global top scorer!)
+                if let Some(&worst_i) = stalled
+                    .iter()
+                    .filter(|&&i| Some(i) != global_top_sp || stalled.len() > 1)
+                    .min_by(|&&a, &&b| {
+                        let sa = g.species[a].champion.as_ref().and_then(|c| c.score).unwrap_or(f64::NEG_INFINITY);
+                        let sb = g.species[b].champion.as_ref().and_then(|c| c.score).unwrap_or(f64::NEG_INFINITY);
+                        sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
+                    })
+                {
+                    if Some(worst_i) != global_top_sp {
                         g.species[worst_i].retired = true;
                         if !quiet {
                             eprintln!(
-                                "[evolve] REPLACE: retired plateaued {} ({}) -> birthing fresh Tabula Rasa species!",
+                                "[evolve] REPLACE: retired stalled {} ({}) -> birthing fresh Tabula Rasa species!",
                                 g.species[worst_i].id, g.species[worst_i].name
                             );
                         }
@@ -2598,10 +2666,21 @@ pub async fn run_evolve(
         }
 
         // Step 3: Select Active Species (Protected Nursery FIRST -> else Velocity + Pareto Simplicity)
+        // Compute Pareto frontier across BOTH archive AND all living species champions!
         let active_sp_idx = {
             let g = state.lock().await;
-            let entries: Vec<ArchiveEntry> = g.archive.values().cloned().collect();
-            let pf = pareto_frontier(&entries);
+            let mut pool: Vec<ArchiveEntry> = g.archive.values().cloned().collect();
+            let mut seen_ids: HashSet<String> = pool.iter().map(|e| e.ant_id.clone()).collect();
+            for s in &g.species {
+                if !s.retired {
+                    if let Some(ref c) = s.champion {
+                        if seen_ids.insert(c.ant_id.clone()) {
+                            pool.push(c.clone());
+                        }
+                    }
+                }
+            }
+            let pf = pareto_frontier(&pool);
             let pareto_ids: HashSet<String> = pf.into_iter().map(|e| e.ant_id).collect();
             select_active_species(&g.species, &pareto_ids)
         };
@@ -2609,7 +2688,7 @@ pub async fn run_evolve(
             break;
         };
 
-        // Step 4: Synchronous Macro Profiler on THIS Active Species's Champion!
+        // Step 4: Synchronous Macro Profiler on THIS Active Species's Champion (isolated notebook & micro_checks)!
         let rem = total_ants - next_idx + 1;
         let macro_req = {
             let g = state.lock().await;
@@ -2633,26 +2712,35 @@ pub async fn run_evolve(
                         "app" => false,
                         _ => g.detected_opt_mode,
                     };
-                    (sp.id.clone(), t.ant_id.clone(), PathBuf::from(&t.artifacts_dir), g.experiments.clone(), is_opt)
+                    let sp_exps: Vec<ExperimentEntry> = g
+                        .experiments
+                        .iter()
+                        .filter(|e| e.species_id == sp.id)
+                        .cloned()
+                        .collect();
+                    let living_cnt = g.species.iter().filter(|s| !s.retired && s.champion.is_some()).count();
+                    let wave_cap = if sp.nursery_waves_left > 0 && living_cnt >= 2 { 2 } else { 3 };
+                    (sp.id.clone(), t.ant_id.clone(), PathBuf::from(&t.artifacts_dir), sp_exps, is_opt, wave_cap)
                 })
             } else {
                 None
             }
         };
-        if let Some((sp_id, top_id, top_dir, exp_snap, is_opt)) = macro_req {
+        if let Some((sp_id, top_id, top_dir, exp_snap, is_opt, wave_cap)) = macro_req {
             let pnum = {
                 let mut g = state.lock().await;
                 g.macro_pass_num += 1;
                 g.macro_pass_num
             };
-            let wave_budget = rem.min(macro_every.max(eff_conc));
-            let (new_tasks, prof_md, mtoks) = run_macro_profiler(
+            let wave_budget = rem.min(eff_conc.min(wave_cap)).max(2);
+            let sp_mc_dir = micro_checks_dir.join(&sp_id);
+            let (new_tasks, prof_md, mtoks, mctoks) = run_macro_profiler(
                 pnum,
                 &raiser_llm,
                 &inputs_dir,
                 &top_dir,
                 &batch_dir.join(format!("macro-profiler-{:02}-{}", pnum, sp_id)),
-                &micro_checks_dir,
+                &sp_mc_dir,
                 &config,
                 &teaching,
                 &exp_snap,
@@ -2664,6 +2752,7 @@ pub async fn run_evolve(
             .await;
             let mut g = state.lock().await;
             g.total_tokens += mtoks;
+            g.total_completion_tokens += mctoks;
             let mut st_snap: Vec<SubTask> = Vec::new();
             if let Some(sp) = g.species.get_mut(sp_idx) {
                 sp.last_profiled_ant_id = Some(top_id);
@@ -2725,7 +2814,19 @@ pub async fn run_evolve(
             let lineages = if is_opt { OPT_LINEAGES } else { APP_LINEAGES };
             let checks = g.ratchet_checks.clone();
             let crit = g.latest_critique.clone();
-            let nb = render_lab_notebook_prompt(&g.experiments, 2800);
+            let sp_id_str = g.species[sp_idx].id.clone();
+            let living_cnt = g.species.iter().filter(|s| !s.retired && s.champion.is_some()).count();
+            // Per-species isolated notebook + shared implementation-free scientist_notes (zero cross-species code leak!)
+            let sci_hdr = if g.scientist_notes.is_empty() {
+                String::new()
+            } else {
+                format!("\n## Empirical Problem Invariants (scientist.md)\n{}\n", g.scientist_notes)
+            };
+            let nb = format!(
+                "{}{}",
+                sci_hdr,
+                render_lab_notebook_for_species(&g.experiments, Some(&sp_id_str), 2400)
+            );
 
             // Snapshot sibling mature species for Cross-Species Thesis Synthesis
             let sibling_opt: Option<(ArchiveEntry, String)> = g
@@ -2763,25 +2864,33 @@ pub async fn run_evolve(
                 .iter()
                 .filter(|st| st.active && st.ants_spent < st.allocated_ants)
                 .count();
-            // Reserve 1 ant for Component Composer if near budget end with >= 2 active subtasks!
-            let wave_n = if active_sts >= 2 && rem >= 3 && rem <= eff_conc {
+            // Cap per-species wave size so EVERY living species completes its Protected Nursery with budget left for post-nursery distill/synthesize/Replace!
+            let max_wave = if sp.nursery_waves_left > 0 && living_cnt >= 2 {
+                eff_conc.min(2)
+            } else {
+                eff_conc.min(3)
+            };
+            let wave_n = if active_sts >= 2 && rem >= 3 && rem <= max_wave {
                 rem - 1
             } else {
-                rem.min(eff_conc)
+                rem.min(max_wave)
             };
 
-            // Subtraction-first `distill` eligibility: post-nursery, >=3.5KB source, not yet distilled
+            // Post-nursery special operators (explicitly reserved so pick_subtask cannot starve them!):
             let mut want_distill = sp.nursery_waves_left == 0
                 && sp_champ.artifact_bytes >= 3_500
                 && sp.distilled_ant_id.as_deref() != Some(sp_champ.ant_id.as_str())
                 && wave_n >= 2;
-            let mut did_synth = false;
+            let mut want_synth = sp.nursery_waves_left == 0
+                && !want_distill
+                && sibling_opt.is_some()
+                && wave_n >= 2;
 
             for slot in 0..wave_n {
                 let idx = next_idx;
                 next_idx += 1;
                 let (lname, lguide) = lineages[(idx - 1) % lineages.len()];
-                // Reserve final slot of a post-nursery wave for subtraction-first `distill`
+                // Reserve final slot of a post-nursery wave for `distill` or cross-species `synthesize`!
                 if want_distill && slot + 1 == wave_n {
                     want_distill = false;
                     sp.distilled_ant_id = Some(sp_champ.ant_id.clone());
@@ -2797,6 +2906,29 @@ pub async fn run_evolve(
                         compose_pair: None,
                         parent_a: Some(sp_champ.clone()),
                         parent_b: None,
+                        seed_override: None,
+                        merge_note: String::new(),
+                        active_checks: checks.clone(),
+                        critique: crit.clone(),
+                        profile_md: sp_prof.clone(),
+                        notebook: nb.clone(),
+                    });
+                } else if want_synth && slot + 1 == wave_n {
+                    want_synth = false;
+                    let (sib_champ, sib_thesis) = sibling_opt.clone().unwrap();
+                    let both_theses = format!("- Species A: {}\n- Species B: {}", sp_thesis, sib_thesis);
+                    jobs.push(AntJob {
+                        idx,
+                        species_idx: sp_idx,
+                        kind: "synthesize",
+                        lineage_name: lname,
+                        lineage_guide: lguide,
+                        species_brief: sp_brief.clone(),
+                        synth_theses: both_theses,
+                        assigned_subtask: None,
+                        compose_pair: None,
+                        parent_a: Some(sp_champ.clone()),
+                        parent_b: Some(sib_champ),
                         seed_override: None,
                         merge_note: String::new(),
                         active_checks: checks.clone(),
@@ -2824,9 +2956,7 @@ pub async fn run_evolve(
                         profile_md: sp_prof.clone(),
                         notebook: nb.clone(),
                     });
-                } else if !did_synth && sibling_opt.is_some() {
-                    did_synth = true;
-                    let (sib_champ, sib_thesis) = sibling_opt.clone().unwrap();
+                } else if let Some((sib_champ, sib_thesis)) = sibling_opt.clone() {
                     let both_theses = format!("- Species A: {}\n- Species B: {}", sp_thesis, sib_thesis);
                     jobs.push(AntJob {
                         idx,
@@ -2878,7 +3008,7 @@ pub async fn run_evolve(
             }
         }
 
-        // Update Species nursery, velocity (relative Δscore), and plateau counter!
+        // Update Species nursery, velocity (relative Δscore), and plateau counter (including stalled nurseries!)
         {
             let mut g = state.lock().await;
             if let Some(sp) = g.species.get_mut(sp_idx) {
@@ -2892,7 +3022,8 @@ pub async fn run_evolve(
                 sp.prev_wave_score = post_score;
                 if sp.nursery_waves_left > 0 {
                     sp.nursery_waves_left -= 1;
-                } else if rel_gain < 0.03 {
+                }
+                if rel_gain < 0.03 {
                     sp.waves_without_gain += 1;
                 } else {
                     sp.waves_without_gain = 0;
@@ -2940,6 +3071,7 @@ pub async fn run_evolve(
             .await;
             let mut g = state.lock().await;
             g.total_tokens += br.prompt_tokens + br.completion_tokens;
+            g.total_completion_tokens += br.completion_tokens;
             for cname in &br.accepted_checks {
                 let p = ratchet_checks_dir.join(cname);
                 if p.is_file() && !g.ratchet_checks.contains(&p) {
@@ -3023,6 +3155,7 @@ pub async fn run_evolve(
         )
         .await;
         st.total_tokens += jr.prompt_tokens + jr.completion_tokens;
+        st.total_completion_tokens += jr.completion_tokens;
         if let Some(ref best_id) = jr.best_run {
             if let Some(found) = archive_vec.iter().find(|e| &e.ant_id == best_id) {
                 best_entry = Some(found.clone());
@@ -3052,7 +3185,16 @@ pub async fn run_evolve(
     }
     write_experiments_md(&experiments_path, &st.experiments, &all_subtasks, &st.latest_profile);
 
-    let pareto_vec = pareto_frontier(&archive_vec);
+    let mut pareto_pool = archive_vec.clone();
+    let mut seen_p: HashSet<String> = pareto_pool.iter().map(|e| e.ant_id.clone()).collect();
+    for s in &st.species {
+        if let Some(ref c) = s.champion {
+            if seen_p.insert(c.ant_id.clone()) {
+                pareto_pool.push(c.clone());
+            }
+        }
+    }
+    let pareto_vec = pareto_frontier(&pareto_pool);
     let species_vec: Vec<SpeciesSummary> = st
         .species
         .iter()
@@ -3114,6 +3256,7 @@ pub async fn run_evolve(
         accepted_mutations: st.accepted_count,
         duration_s: (start.elapsed().as_secs_f64() * 100.0).round() / 100.0,
         total_tokens: st.total_tokens,
+        total_completion_tokens: st.total_completion_tokens,
         best_niche: best_entry.as_ref().map(|e| e.niche.clone()),
         best_ant_id: best_entry.as_ref().map(|e| e.ant_id.clone()),
         best_score: best_entry.as_ref().and_then(|e| e.score),

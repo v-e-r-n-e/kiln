@@ -986,6 +986,10 @@ mod tests {
         assert_eq!(e_ok.exit_code, 0);
         assert!(fs::read_to_string(arts.join("app.ts")).unwrap().contains("x = 42"));
 
+        // Non-unique target MUST be rejected unless replace_all: true!
+        let e_amb = exec_edit_file(&serde_json::json!({"path": "$KILN_ARTIFACTS/app.ts", "target": "export const", "replacement": "const"}), &sb, &work, &arts, &inp, None, false).await;
+        assert_ne!(e_amb.exit_code, 0, "edit_file must reject ambiguous non-unique target by default");
+
         if crate::sandbox::which("node").is_some() {
             let j = exec_js_eval(
                 &serde_json::json!({"code": "const hits = kiln.grep('x = 42', kiln.env.artifacts); kiln.edit('$KILN_ARTIFACTS/app.ts', 'y = 2', 'y = 99'); return {count: hits.length, files: kiln.files()};"}),
