@@ -1,17 +1,23 @@
-//! Hierarchical MAP-Elites Evolutionary Archive (`kiln evolve` v0.4).
+//! Profile-Guided Hierarchical MAP-Elites Archive (`kiln evolve` v0.5).
 //!
 //! Combines:
-//! 1. **Domain-Aware MAP-Elites Niches** (`auto | app | opt`) using source-only byte buckets
-//!    (ignoring compiled `.so`/`.pyc` binaries so native C/Cython artifacts keep niche diversity).
-//! 2. **Shared Lab Notebook (`EXPERIMENTS.md`)**: every ant's technique, score, and failure notes
-//!    are persisted and injected into subsequent ants so generations compound without repeating dead ends.
-//! 3. **Macro Sub-Task Coordinator + Dynamic Ant-Budget Allocator (`--macro-every K`)**:
-//!    periodically decomposes the current Champion into 2-4 concrete sub-tasks/bottlenecks with
-//!    allocated ant budgets, prunes dead-end sub-tasks automatically, and reserves ~25% of ants
-//!    for deep `macro-leap` / `crossover` paradigm shifts.
+//! 1. **Bash-Enabled Macro Profiler (`--macro-every K`)**: actually profiles the current Champion
+//!    inside a read-only sandbox (`cProfile` / phase timers), writes measured `profile.md`, emits
+//!    optional fast `micro_checks/<slug>.sh`, and decomposes the ant budget across 2-4 orthogonal
+//!    profile-ranked sub-tasks (`subtasks.json`).
+//! 2. **Dynamic Sub-Task Budget Allocator + Dead-End Pruning**: routes micro-ants to the highest-
+//!    yield active bottlenecks and auto-prunes sub-tasks that fail twice with zero gain.
+//! 3. **Automatic Component Composer (`kind = "compose"`)**: whenever two distinct sub-tasks each
+//!    produce an independent breakthrough, automatically dispatches a Composer ant to graft both
+//!    orthogonal speedups together so their gains multiply ($O(A + B)$ instead of $O(A \times B)$).
+//! 4. **Shared Lab Notebook (`EXPERIMENTS.md`)**: every ant's technique, score, and failure notes
+//!    are persisted and injected into future ants so generations never repeat dead ends.
+//! 5. **25% Macro-Leap Reserve + Domain-Aware Niches (`auto | app | opt`)**: preserves deep
+//!    whole-paradigm exploration (`seed_turns`) alongside focused component evolution.
 
 use std::collections::{BTreeMap, HashSet};
 use std::fs;
+use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Instant;
@@ -22,14 +28,14 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use tokio::sync::{Mutex, Semaphore};
 
-use crate::llm::LLMClient;
+use crate::llm::{bash_tool_schema, extract_bash_args, LLMClient};
 use crate::mcp::MCPProxy;
 use crate::ratchet::{king_of_hill_judge, run_bar_raiser, BarRaiserResult, JudgeResult};
 use crate::runner::{
     build_symbol_skeleton, collect_artifact_snapshot, discover_checks, read_bounded_file,
     run_single_with_ref, RunConfig, RunSummary,
 };
-use crate::sandbox::copy_tree_cow;
+use crate::sandbox::{copy_tree_cow, Sandbox};
 use crate::teach::{load_teaching_bundle, TeachingBundle};
 
 const APP_LINEAGES: &[(&str, &str)] = &[
@@ -92,6 +98,10 @@ pub struct ArchiveEntry {
 pub struct SubTask {
     pub slug: String,
     pub title: String,
+    #[serde(default)]
+    pub target_symbol: String,
+    #[serde(default)]
+    pub time_share_pct: Option<f64>,
     pub directive: String,
     pub allocated_ants: usize,
     #[serde(default)]
@@ -102,6 +112,12 @@ pub struct SubTask {
     pub fail_streak: usize,
     #[serde(default)]
     pub best_score: Option<f64>,
+    #[serde(default)]
+    pub best_ant_id: Option<String>,
+    #[serde(default)]
+    pub best_artifacts_dir: Option<String>,
+    #[serde(default)]
+    pub micro_check: Option<String>,
     #[serde(default = "default_true")]
     pub active: bool,
 }
@@ -128,7 +144,7 @@ pub struct ExperimentEntry {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct GenealogyEvent {
     pub ant_id: String,
-    pub kind: String, // "seed" | "subtask" | "mutate" | "crossover" | "macro-leap"
+    pub kind: String, // "seed" | "subtask" | "compose" | "mutate" | "crossover" | "macro-leap"
     pub target_lineage: String,
     #[serde(default)]
     pub subtask: Option<String>,
@@ -178,9 +194,11 @@ struct SharedState {
     archive: BTreeMap<String, ArchiveEntry>,
     ratchet_checks: Vec<PathBuf>,
     latest_critique: String,
+    latest_profile: String,
     genealogy: Vec<GenealogyEvent>,
     experiments: Vec<ExperimentEntry>,
     subtasks: Vec<SubTask>,
+    composed_pairs: HashSet<(String, String)>,
     bar_raisers: Vec<BarRaiserResult>,
     completed_count: usize,
     accepted_count: usize,
@@ -189,6 +207,7 @@ struct SharedState {
     raiser_running: bool,
     next_macro_at: usize,
     macro_running: bool,
+    macro_pass_num: usize,
     detected_opt_mode: bool,
 }
 
@@ -269,9 +288,8 @@ fn best_resident(archive: &BTreeMap<String, ArchiveEntry>) -> Option<ArchiveEntr
 }
 
 /// Dynamic bandit-style subtask picker: auto-prunes dead-end subtasks (2+ consecutive failures
-/// with zero improvements) and routes ant budget toward active subtasks with highest yield.
+/// with zero improvements) and routes ant budget toward active subtasks with highest leverage.
 pub fn pick_subtask(subtasks: &mut [SubTask]) -> Option<SubTask> {
-    // Auto-prune dead ends so remaining budget shifts to productive subtasks
     for st in subtasks.iter_mut() {
         if st.active && st.fail_streak >= 2 && st.improvements == 0 {
             st.active = false;
@@ -282,11 +300,12 @@ pub fn pick_subtask(subtasks: &mut [SubTask]) -> Option<SubTask> {
         .enumerate()
         .filter(|(_, st)| st.active && st.ants_spent < st.allocated_ants)
         .max_by(|(_, a), (_, b)| {
-            // Prioritize unexplored (ants_spent == 0) first, then highest improvement yield
             let a_unexplored = u8::from(a.ants_spent == 0);
             let b_unexplored = u8::from(b.ants_spent == 0);
-            let a_yield = ((a.improvements + 1) as f64) / ((a.ants_spent + 1) as f64);
-            let b_yield = ((b.improvements + 1) as f64) / ((b.ants_spent + 1) as f64);
+            let a_share = a.time_share_pct.unwrap_or(25.0);
+            let b_share = b.time_share_pct.unwrap_or(25.0);
+            let a_yield = ((a.improvements + 1) as f64) / ((a.ants_spent + 1) as f64) * (1.0 + a_share / 100.0);
+            let b_yield = ((b.improvements + 1) as f64) / ((b.ants_spent + 1) as f64) * (1.0 + b_share / 100.0);
             a_unexplored
                 .cmp(&b_unexplored)
                 .then_with(|| a_yield.partial_cmp(&b_yield).unwrap_or(std::cmp::Ordering::Equal))
@@ -296,6 +315,52 @@ pub fn pick_subtask(subtasks: &mut [SubTask]) -> Option<SubTask> {
 
     subtasks[best_idx].ants_spent += 1;
     Some(subtasks[best_idx].clone())
+}
+
+/// Find a pair of distinct sub-tasks that EACH independently produced an improved artifact
+/// and have not yet been composed together, so a Component Composer ant can multiply their gains.
+pub fn find_composable_pair(
+    subtasks: &[SubTask],
+    composed: &mut HashSet<(String, String)>,
+) -> Option<(SubTask, SubTask)> {
+    let mut winners: Vec<&SubTask> = subtasks
+        .iter()
+        .filter(|st| {
+            st.improvements > 0
+                && st.best_ant_id.is_some()
+                && st.best_artifacts_dir.is_some()
+        })
+        .collect();
+    if winners.len() < 2 {
+        return None;
+    }
+    winners.sort_by(|a, b| {
+        b.best_score
+            .unwrap_or(f64::NEG_INFINITY)
+            .partial_cmp(&a.best_score.unwrap_or(f64::NEG_INFINITY))
+            .unwrap_or(std::cmp::Ordering::Equal)
+    });
+    for i in 0..winners.len() {
+        for j in (i + 1)..winners.len() {
+            let a = winners[i];
+            let b = winners[j];
+            let id_a = a.best_ant_id.as_ref().unwrap();
+            let id_b = b.best_ant_id.as_ref().unwrap();
+            if id_a == id_b {
+                continue;
+            }
+            let key = if id_a < id_b {
+                (id_a.clone(), id_b.clone())
+            } else {
+                (id_b.clone(), id_a.clone())
+            };
+            if !composed.contains(&key) {
+                composed.insert(key);
+                return Some((a.clone(), b.clone()));
+            }
+        }
+    }
+    None
 }
 
 fn format_experiment_line(e: &ExperimentEntry) -> String {
@@ -338,7 +403,6 @@ fn render_lab_notebook_prompt(experiments: &[ExperimentEntry], max_chars: usize)
     let mut lines: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
 
-    // Top 5 highest-scoring accepted experiments first
     let mut top: Vec<&ExperimentEntry> = experiments
         .iter()
         .filter(|e| e.accepted || e.score.is_some())
@@ -357,7 +421,6 @@ fn render_lab_notebook_prompt(experiments: &[ExperimentEntry], max_chars: usize)
         }
     }
 
-    // Most recent 12 experiments (including FAIL dead-ends so future ants don't repeat them!)
     lines.push("### Recent Experiments & Dead Ends (DO NOT repeat failed approaches)".to_string());
     let start = experiments.len().saturating_sub(12);
     for e in &experiments[start..] {
@@ -376,8 +439,21 @@ fn render_lab_notebook_prompt(experiments: &[ExperimentEntry], max_chars: usize)
     out
 }
 
-fn write_experiments_md(path: &Path, experiments: &[ExperimentEntry], subtasks: &[SubTask]) {
-    let mut lines = vec!["# Shared Evolutionary Lab Notebook (`EXPERIMENTS.md`)".to_string(), String::new()];
+fn write_experiments_md(
+    path: &Path,
+    experiments: &[ExperimentEntry],
+    subtasks: &[SubTask],
+    profile_md: &str,
+) {
+    let mut lines = vec![
+        "# Shared Evolutionary Lab Notebook (`EXPERIMENTS.md`)".to_string(),
+        String::new(),
+    ];
+    if !profile_md.trim().is_empty() {
+        lines.push("## Measured Champion Profile (`profile.md`)".to_string());
+        lines.push(profile_md.trim().to_string());
+        lines.push(String::new());
+    }
     if !subtasks.is_empty() {
         lines.push("## Active Macro Sub-Task Decomposition".to_string());
         for st in subtasks {
@@ -386,9 +462,22 @@ fn write_experiments_md(path: &Path, experiments: &[ExperimentEntry], subtasks: 
                 .best_score
                 .map(|s| format!("{:.3}", s))
                 .unwrap_or_else(|| "-".to_string());
+            let share = st
+                .time_share_pct
+                .map(|p| format!(" ({:.0}% time)", p))
+                .unwrap_or_default();
             lines.push(format!(
-                "- `{}` ({}, budget {}/{}, improvements={}, best={}): {} — {}",
-                st.slug, st.title, st.ants_spent, st.allocated_ants, st.improvements, bs, state, st.directive
+                "- `{}` ({}{}, target=`{}`, budget {}/{}, impr={}, best={}): [{}] {}",
+                st.slug,
+                st.title,
+                share,
+                st.target_symbol,
+                st.ants_spent,
+                st.allocated_ants,
+                st.improvements,
+                bs,
+                state,
+                st.directive
             ));
         }
         lines.push(String::new());
@@ -400,62 +489,8 @@ fn write_experiments_md(path: &Path, experiments: &[ExperimentEntry], subtasks: 
     let _ = fs::write(path, lines.join("\n") + "\n");
 }
 
-/// Macro Strategist: inspects the current Champion + Lab Notebook and divides the remaining
-/// ant budget across 2-4 concrete, non-overlapping sub-tasks targeting the biggest bottlenecks.
-async fn run_macro_decompose(
-    llm: &LLMClient,
-    inputs_dir: &Path,
-    champion_dir: &Path,
-    experiments: &[ExperimentEntry],
-    remaining_ants: usize,
-    is_opt_mode: bool,
-    anchor: &str,
-) -> (Vec<SubTask>, u64) {
-    // Reserve ~25% of remaining ants for macro-leap / crossover explorers
-    let subtask_budget = ((remaining_ants * 3) / 4).max(2);
-    let spec_text = read_bounded_file(&inputs_dir.join("spec.md"), 3500);
-    let champ_snap = collect_artifact_snapshot(champion_dir, 9000);
-    let notebook = render_lab_notebook_prompt(experiments, 3500);
-    let domain_hint = if is_opt_mode {
-        "This is a quantitative optimization task (higher KILN_SCORE is better). Decompose into concrete, orthogonal performance bottlenecks (e.g., Python->C marshaling elimination, algorithmic/asymptotic reformulation, bit-parallel/AVX2 C kernel, memory/cache workspace reuse) that individual ants can optimize step-by-step."
-    } else {
-        "Decompose into 2-4 concrete, non-overlapping engineering/quality sub-tasks (specific modules, mechanics, edge-case hardening, or polish) that individual ants can execute cleanly one at a time."
-    };
-    let anchor_hint = if anchor.is_empty() {
-        String::new()
-    } else {
-        format!("\nGold-standard anchor: {}", anchor)
-    };
-
-    let messages = vec![
-        json!({
-            "role": "system",
-            "content": format!(
-                "You are a Macro Evolution Strategist directing a fleet of autonomous engineering ants.\n\
-                 {}\n\
-                 Given the spec, current Champion code, and Shared Lab Notebook, divide an ant budget of {} ants \
-                 across 2 to 4 concrete, NON-OVERLAPPING sub-tasks targeting the highest-leverage bottlenecks or upgrades.\n\
-                 Each sub-task must be specific enough for ONE ant to execute cleanly without rewriting unrelated parts.\n\
-                 DO NOT propose techniques that already failed in the Lab Notebook.\n\
-                 Respond ONLY with valid JSON:\n\
-                 {{\"subtasks\": [{{\"slug\": \"short-kebab-slug\", \"title\": \"Short Title\", \"directive\": \"Exact file/function to change, concrete technique, and target bottleneck\", \"ants\": 3}}]}}",
-                domain_hint, subtask_budget
-            )
-        }),
-        json!({
-            "role": "user",
-            "content": format!(
-                "# Spec\n{}{}\n\n# Current Best Champion\n{}\n{}\n\nAllocate total {} ants across 2-4 high-leverage sub-tasks.",
-                spec_text, anchor_hint, champ_snap, notebook, subtask_budget
-            )
-        }),
-    ];
-
-    let Ok(resp) = llm.chat(&messages, None, Some(0.2)).await else {
-        return (Vec::new(), 0);
-    };
-    let toks = resp.total_tokens;
-    let mut json_text = resp.content.trim().to_string();
+fn parse_subtasks_json(raw: &str, subtask_budget: usize, micro_checks_dir: &Path) -> Vec<SubTask> {
+    let mut json_text = raw.trim().to_string();
     if json_text.contains("```") {
         for part in json_text.split("```") {
             let mut s = part.trim();
@@ -469,7 +504,7 @@ async fn run_macro_decompose(
         }
     }
     let Ok(parsed) = serde_json::from_str::<Value>(&json_text) else {
-        return (Vec::new(), toks);
+        return Vec::new();
     };
     let mut out = Vec::new();
     if let Some(arr) = parsed.get("subtasks").and_then(|v| v.as_array()) {
@@ -483,9 +518,24 @@ async fn run_macro_decompose(
             let slug = item
                 .get("slug")
                 .and_then(|v| v.as_str())
-                .map(|s| s.trim().to_string())
+                .map(|s| {
+                    s.trim()
+                        .chars()
+                        .map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' { c } else { '-' })
+                        .collect::<String>()
+                })
                 .filter(|s| !s.is_empty())
                 .unwrap_or_else(|| format!("subtask-{}", i + 1));
+            let target_symbol = item
+                .get("target_symbol")
+                .and_then(|v| v.as_str())
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let time_share_pct = item
+                .get("time_share_pct")
+                .and_then(|v| v.as_f64())
+                .filter(|v| v.is_finite() && *v >= 0.0 && *v <= 100.0);
             let directive = item
                 .get("directive")
                 .and_then(|v| v.as_str())
@@ -497,22 +547,231 @@ async fn run_macro_decompose(
                 .and_then(|v| v.as_u64())
                 .unwrap_or(2)
                 .clamp(1, subtask_budget.max(1) as u64) as usize;
+            let mc_cand = micro_checks_dir.join(format!("{}.sh", slug));
+            let micro_check = if mc_cand.is_file() {
+                Some(mc_cand.display().to_string())
+            } else {
+                None
+            };
             if !directive.is_empty() {
                 out.push(SubTask {
                     slug,
                     title,
+                    target_symbol,
+                    time_share_pct,
                     directive,
                     allocated_ants: ants,
                     ants_spent: 0,
                     improvements: 0,
                     fail_streak: 0,
                     best_score: None,
+                    best_ant_id: None,
+                    best_artifacts_dir: None,
+                    micro_check,
                     active: true,
                 });
             }
         }
     }
-    (out, toks)
+    out
+}
+
+/// Bash-Enabled Macro Profiler (`v0.5`):
+/// Runs real profiling (`cProfile`, phase timers, native symbol inspection) against the current
+/// Champion inside a read-only sandbox, writes `profile.md`, optionally emits verified fast
+/// micro-benchmarks in `micro_checks/<slug>.sh`, and produces profile-ranked `SubTask`s!
+#[allow(clippy::too_many_arguments)]
+async fn run_macro_profiler(
+    pass_num: usize,
+    llm: &LLMClient,
+    inputs_dir: &Path,
+    champion_dir: &Path,
+    profiler_root: &Path,
+    shared_micro_dir: &Path,
+    config: &RunConfig,
+    teaching: &TeachingBundle,
+    experiments: &[ExperimentEntry],
+    remaining_ants: usize,
+    is_opt_mode: bool,
+    anchor: &str,
+    quiet: bool,
+) -> (Vec<SubTask>, String, u64) {
+    let subtask_budget = ((remaining_ants * 3) / 4).max(2);
+    let work_dir = profiler_root.join("work");
+    let dummy_arts = profiler_root.join("artifacts");
+    let local_mc_dir = work_dir.join("micro_checks");
+    let _ = fs::create_dir_all(&local_mc_dir);
+    let _ = fs::create_dir_all(&dummy_arts);
+
+    let mut sb_cfg = config.sandbox.clone();
+    sb_cfg.cmd_timeout_s = sb_cfg.cmd_timeout_s.min(45);
+    let mut sb = match Sandbox::new(
+        sb_cfg,
+        inputs_dir,
+        &work_dir,
+        &dummy_arts,
+        teaching.skills.clone(),
+        Vec::new(),
+        Some(champion_dir),
+        None,
+    ) {
+        Ok(s) => s,
+        Err(_) => return (Vec::new(), String::new(), 0),
+    };
+
+    let mut total_toks = 0u64;
+    let mut last_content = String::new();
+    let max_turns: usize = 8;
+    let start = Instant::now();
+
+    let run_res: Result<()> = async {
+        sb.start().await?;
+        let champ_vis = sb.champion_path.clone().unwrap_or_default();
+        let spec_text = read_bounded_file(&inputs_dir.join("spec.md"), 3500);
+        let champ_snap = collect_artifact_snapshot(champion_dir, 9000);
+        let notebook = render_lab_notebook_prompt(experiments, 3000);
+
+        let mode_guide = if is_opt_mode {
+            "Measure exact phase timings (e.g., input parsing/marshaling vs core algorithm vs output conversion) via Python `time.perf_counter()` / `cProfile` / `gcc` timing against `$KILN_CHAMPION`. Identify the exact % of total runtime in each phase, then decompose into 2-4 ORTHOGONAL bottlenecks so parallel micro-ants can optimize each component independently and a Composer can multiply their speedups!"
+        } else {
+            "Inspect and exercise `$KILN_CHAMPION` via bash, measure/diagnose the top 2-4 orthogonal defects or architectural subsystems, and decompose them into clean independent sub-tasks."
+        };
+        let anchor_hint = if anchor.is_empty() {
+            String::new()
+        } else {
+            format!("\nGold-standard anchor: {}", anchor)
+        };
+
+        let sys_prompt = format!(
+            "You are a Profile-Guided Macro Evolution Strategist inside an isolated OS sandbox. No human to chat with.\n\
+             - Spec & checks (READ-ONLY): {}\n\
+             - Current Champion (READ-ONLY): {}\n\
+             - Your workspace (read-write): {}\n\n\
+             {}\n\n\
+             You have {} bash turns (budget ~90s). Be FAST and EMPIRICAL:\n\
+             1. Spend turns 1-4 running a real profiling script via `bash` to MEASURE exact millisecond & % breakdowns of `$KILN_CHAMPION`.\n\
+             2. Write `{}/profile.md` (<=35 lines) summarizing the measured phase timings, bottleneck percentages, and theoretical speed floor.\n\
+             3. Optionally write fast (<3s) micro-benchmark scripts to `{}/micro_checks/<slug>.sh` (executable bash reading `$KILN_ARTIFACTS`, exiting 0, printing micro-timing for that single component).\n\
+             4. Write `{}/subtasks.json` allocating {} total ants across 2 to 4 ORTHOGONAL, NON-OVERLAPPING sub-tasks:\n\
+                {{\"subtasks\": [{{\"slug\": \"short-slug\", \"title\": \"Short Title\", \"target_symbol\": \"file.py:fn_or_kernel\", \"time_share_pct\": 62.0, \"directive\": \"Concrete measured bottleneck & surgical technique\", \"ants\": 3}}]}}\n\
+             DO NOT propose ideas that already failed in EXPERIMENTS.md. Stop calling tools once `profile.md` and `subtasks.json` exist.",
+            sb.inputs_path, champ_vis, sb.work_path, mode_guide, max_turns, sb.work_path, sb.work_path, sb.work_path, subtask_budget
+        );
+
+        let user_seed = format!(
+            "=== MACRO PROFILER PASS {} ===\n\n## Spec\n{}{}\n\n## Current Best Champion ({})\n{}\n{}\n\nProfile `{}` via bash, write `{}/profile.md` and `{}/subtasks.json`.",
+            pass_num, spec_text, anchor_hint, champ_vis, champ_snap, notebook, champ_vis, sb.work_path, sb.work_path
+        );
+
+        let mut messages = vec![
+            json!({"role": "system", "content": sys_prompt}),
+            json!({"role": "user", "content": user_seed}),
+        ];
+        let tools = bash_tool_schema();
+
+        for turn in 1..=max_turns {
+            if start.elapsed().as_secs() >= 95 {
+                break;
+            }
+            let resp = llm.chat(&messages, Some(&tools), Some(0.2)).await?;
+            total_toks += resp.total_tokens;
+            last_content = resp.content.clone();
+            messages.push(resp.raw_message.clone());
+
+            if resp.tool_calls.is_empty() {
+                break;
+            }
+
+            for tc in &resp.tool_calls {
+                let (cmd, timeout_override) = extract_bash_args(&tc.arguments);
+                let mut out_txt = if cmd.is_empty() {
+                    "[error: empty script]".to_string()
+                } else {
+                    let ex = sb.exec(&cmd, timeout_override.or(Some(35))).await;
+                    format!(
+                        "{}\n[exit={} | {}s | turn={}/{}]",
+                        ex.output.trim_end(),
+                        ex.exit_code,
+                        ex.duration_s,
+                        turn,
+                        max_turns
+                    )
+                    .trim()
+                    .to_string()
+                };
+
+                let has_st = work_dir.join("subtasks.json").is_file();
+                if turn >= max_turns.saturating_sub(3) && !has_st && turn < max_turns {
+                    out_txt.push_str(&format!(
+                        "\n[kiln macro-profiler: ONLY {} TURNS LEFT and subtasks.json is missing! Write {}/profile.md and {}/subtasks.json NOW.]",
+                        max_turns - turn, sb.work_path, sb.work_path
+                    ));
+                }
+                messages.push(json!({
+                    "role": "tool",
+                    "tool_call_id": tc.id,
+                    "content": out_txt,
+                }));
+            }
+
+            if work_dir.join("subtasks.json").is_file() && work_dir.join("profile.md").is_file() {
+                break;
+            }
+        }
+        Ok(())
+    }
+    .await;
+
+    if let Err(e) = run_res {
+        if !quiet {
+            eprintln!("[macro-profiler-{}] warning: {}", pass_num, e);
+        }
+    }
+    sb.close().await;
+
+    // Copy any syntax-valid micro_checks/*.sh into shared batch micro_checks/ dir
+    let _ = fs::create_dir_all(shared_micro_dir);
+    if let Ok(rd) = fs::read_dir(&local_mc_dir) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if !p.is_file() {
+                continue;
+            }
+            let Some(fname) = p.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !fname.ends_with(".sh") {
+                continue;
+            }
+            let ok = std::process::Command::new("/bin/bash")
+                .arg("-n")
+                .arg(&p)
+                .status()
+                .map(|s| s.success())
+                .unwrap_or(false);
+            if ok {
+                let dst = shared_micro_dir.join(fname);
+                if fs::copy(&p, &dst).is_ok() {
+                    if let Ok(m) = fs::metadata(&dst) {
+                        let mut perms = m.permissions();
+                        perms.set_mode(perms.mode() | 0o111);
+                        let _ = fs::set_permissions(&dst, perms);
+                    }
+                }
+            }
+        }
+    }
+
+    let profile_md = fs::read_to_string(work_dir.join("profile.md"))
+        .unwrap_or_default()
+        .chars()
+        .take(2500)
+        .collect::<String>();
+
+    let raw_subtasks = fs::read_to_string(work_dir.join("subtasks.json"))
+        .unwrap_or_else(|_| last_content);
+    let subtasks = parse_subtasks_json(&raw_subtasks, subtask_budget, shared_micro_dir);
+    (subtasks, profile_md, total_toks)
 }
 
 pub fn render_evolve_table(summary: &EvolveSummary) -> String {
@@ -559,15 +818,20 @@ pub fn render_evolve_table(summary: &EvolveSummary) -> String {
     }
     if !summary.subtasks.is_empty() {
         rows.push(String::new());
-        rows.push("Macro Sub-Tasks:".to_string());
+        rows.push("Profile-Guided Macro Sub-Tasks:".to_string());
         for st in &summary.subtasks {
             let bs = st
                 .best_score
                 .map(|s| format!("{:.3}", s))
                 .unwrap_or_else(|| "-".to_string());
+            let share = st
+                .time_share_pct
+                .map(|p| format!("{:.0}%", p))
+                .unwrap_or_else(|| "-".to_string());
             rows.push(format!(
-                "  - {:<24} budget={}/{}  impr={}  best={:<8} [{}]",
+                "  - {:<24} share={:<4} budget={}/{}  impr={}  best={:<8} [{}]",
                 st.slug,
+                share,
                 st.ants_spent,
                 st.allocated_ants,
                 st.improvements,
@@ -608,11 +872,14 @@ pub fn render_evolve_table(summary: &EvolveSummary) -> String {
 
 pub fn render_evolve_markdown(summary: &EvolveSummary) -> String {
     let mut lines = vec![
-        format!("# Hierarchical MAP-Elites Archive `{}`", summary.batch_id),
+        format!("# Profile-Guided Hierarchical Archive `{}`", summary.batch_id),
         String::new(),
         format!("- **Model (Ants):** `{}`", summary.model),
-        format!("- **Model (Macro / Raiser / Judge):** `{}`", summary.raiser_model),
-        format!("- **Niche Mode:** `{}` | **Sandbox:** `{}`", summary.niche_mode, summary.sandbox),
+        format!("- **Model (Profiler / Raiser / Judge):** `{}`", summary.raiser_model),
+        format!(
+            "- **Niche Mode:** `{}` | **Sandbox:** `{}`",
+            summary.niche_mode, summary.sandbox
+        ),
         format!(
             "- **Ants:** {} total, {} accepted into archive (concurrency={}, exec_slots={})",
             summary.total_ants, summary.accepted_mutations, summary.concurrency, summary.exec_slots
@@ -658,18 +925,24 @@ pub fn render_evolve_markdown(summary: &EvolveSummary) -> String {
     }
     if !summary.subtasks.is_empty() {
         lines.push(String::new());
-        lines.push("## Macro Sub-Task Decomposition".to_string());
+        lines.push("## Profile-Guided Macro Sub-Tasks".to_string());
         lines.push(String::new());
-        lines.push("| Sub-Task | Budget Used | Improvements | Best Score | Status | Directive |".to_string());
-        lines.push("|---|---:|---:|---:|---|---|".to_string());
+        lines.push("| Sub-Task | Share | Target | Budget | Impr | Best | Status | Directive |".to_string());
+        lines.push("|---|---:|---|---:|---:|---:|---|---|".to_string());
         for st in &summary.subtasks {
             let bs = st
                 .best_score
                 .map(|s| format!("{:.3}", s))
                 .unwrap_or_else(|| "-".to_string());
+            let sh = st
+                .time_share_pct
+                .map(|p| format!("{:.0}%", p))
+                .unwrap_or_else(|| "-".to_string());
             lines.push(format!(
-                "| `{}` | {}/{} | {} | {} | {} | {} |",
+                "| `{}` | {} | `{}` | {}/{} | {} | {} | {} | {} |",
                 st.slug,
+                sh,
+                st.target_symbol,
                 st.ants_spent,
                 st.allocated_ants,
                 st.improvements,
@@ -759,9 +1032,11 @@ pub async fn run_evolve(
     let batch_dir = project_dir.join("runs").join(&batch_id);
     let archive_dir = batch_dir.join("archive");
     let ratchet_checks_dir = batch_dir.join("ratchet_checks");
+    let micro_checks_dir = batch_dir.join("micro_checks");
     let experiments_path = batch_dir.join("EXPERIMENTS.md");
     fs::create_dir_all(&archive_dir)?;
     fs::create_dir_all(&ratchet_checks_dir)?;
+    fs::create_dir_all(&micro_checks_dir)?;
 
     let start = Instant::now();
     let log = |msg: &str| {
@@ -792,7 +1067,6 @@ pub async fn run_evolve(
             .collect(),
     );
 
-    // Auto-detect optimization mode from spec/checks if niche_mode == "auto"
     let spec_preview = read_bounded_file(&inputs_dir.join("spec.md"), 4000);
     let initial_opt_mode = match niche_mode.as_str() {
         "opt" => true,
@@ -832,21 +1106,31 @@ pub async fn run_evolve(
         }
     }
 
+    // Trigger first profile-guided decomposition early (after 2 ants) so sub-task evolution starts right away!
+    let first_macro = if macro_every > 0 {
+        macro_every.min(2)
+    } else {
+        usize::MAX
+    };
+
     let state = Arc::new(Mutex::new(SharedState {
         archive: initial_archive,
         ratchet_checks: Vec::new(),
         latest_critique: String::new(),
+        latest_profile: String::new(),
         genealogy: Vec::new(),
         experiments: Vec::new(),
         subtasks: Vec::new(),
+        composed_pairs: HashSet::new(),
         bar_raisers: Vec::new(),
         completed_count: 0,
         accepted_count: 0,
         total_tokens: 0,
         next_raiser_at: if raiser_every > 0 { raiser_every } else { usize::MAX },
         raiser_running: false,
-        next_macro_at: if macro_every > 0 { macro_every } else { usize::MAX },
+        next_macro_at: first_macro,
         macro_running: false,
+        macro_pass_num: 0,
         detected_opt_mode: initial_opt_mode,
     }));
 
@@ -858,7 +1142,7 @@ pub async fn run_evolve(
     ant_cfg.max_turns_per_epoch = ant_turns.max(2);
 
     log(&format!(
-        "=== EVOLVE v0.4 HIERARCHICAL MAP-ELITES | ants={}, conc={}, slots={}, ant_turns={}, seed_turns={}, macro_every={}, raiser_every={}, niches={} ===",
+        "=== EVOLVE v0.5 PROFILE-GUIDED HIERARCHICAL | ants={}, conc={}, slots={}, ant_turns={}, seed_turns={}, macro_every={}, raiser_every={}, niches={} ===",
         total_ants, eff_conc, exec_slots_count, ant_turns, seed_turns, macro_every, raiser_every,
         if initial_opt_mode { "opt" } else { niche_mode.as_str() }
     ));
@@ -875,6 +1159,7 @@ pub async fn run_evolve(
         let bdir = batch_dir.clone();
         let adir_root = archive_dir.clone();
         let rc_dir = ratchet_checks_dir.clone();
+        let mc_dir = micro_checks_dir.clone();
         let exp_path = experiments_path.clone();
         let cfg_ant = ant_cfg.clone();
         let cfg_full = config.clone();
@@ -894,11 +1179,37 @@ pub async fn run_evolve(
             let ant_id = format!("ant-{:04}", idx);
             let run_dir = bdir.join(&ant_id);
 
-            // Snapshot parent(s), active subtask, lab notebook, and checks from archive
-            let (kind, lineage_name, lineage_guide, assigned_subtask, parent_a, parent_b, active_checks, critique, notebook, skip) = {
+            // Snapshot assignment: priority order -> seed -> compose (2 orthogonal winners!) -> macro-leap (25%) -> subtask -> crossover/mutate
+            let (
+                kind,
+                lineage_name,
+                lineage_guide,
+                assigned_subtask,
+                compose_pair,
+                parent_a,
+                parent_b,
+                active_checks,
+                critique,
+                profile_md,
+                notebook,
+                skip,
+            ) = {
                 let mut g = st_arc.lock().await;
                 if g.total_tokens >= max_batch_tokens {
-                    ("skip", "", "", None, None, None, Vec::new(), String::new(), String::new(), true)
+                    (
+                        "skip",
+                        "",
+                        "",
+                        None,
+                        None,
+                        None,
+                        None,
+                        Vec::new(),
+                        String::new(),
+                        String::new(),
+                        String::new(),
+                        true,
+                    )
                 } else {
                     let is_opt = match nmode_c.as_str() {
                         "opt" => true,
@@ -910,12 +1221,76 @@ pub async fn run_evolve(
                     let residents: Vec<ArchiveEntry> = g.archive.values().cloned().collect();
                     let checks = g.ratchet_checks.clone();
                     let crit = g.latest_critique.clone();
-                    let nb = render_lab_notebook_prompt(&g.experiments, 3000);
+                    let prof = g.latest_profile.clone();
+                    let nb = render_lab_notebook_prompt(&g.experiments, 2800);
 
                     if residents.is_empty() {
-                        ("seed", lname, lguide, None, None, None, checks, crit, nb, false)
+                        ("seed", lname, lguide, None, None, None, None, checks, crit, prof, nb, false)
+                    } else if let Some((st_a, st_b)) = {
+                        let mut cp = std::mem::take(&mut g.composed_pairs);
+                        let res = find_composable_pair(&g.subtasks, &mut cp);
+                        g.composed_pairs = cp;
+                        res
+                    } {
+                        // AUTOMATIC COMPONENT COMPOSER: graft two orthogonal sub-task breakthroughs!
+                        let pa_dir = st_a.best_artifacts_dir.clone().unwrap_or_default();
+                        let pb_dir = st_b.best_artifacts_dir.clone().unwrap_or_default();
+                        let pa_id = st_a.best_ant_id.clone().unwrap_or_default();
+                        let pb_id = st_b.best_ant_id.clone().unwrap_or_default();
+                        let pa = residents
+                            .iter()
+                            .find(|r| r.ant_id == pa_id)
+                            .cloned()
+                            .unwrap_or_else(|| ArchiveEntry {
+                                niche: format!("compose:{}", st_a.slug),
+                                lineage: lname.to_string(),
+                                size_bucket: "balanced".to_string(),
+                                ant_id: pa_id,
+                                generation: 2,
+                                checks_passed: 1,
+                                checks_total: 1,
+                                score: st_a.best_score,
+                                check_time_s: 0.0,
+                                artifact_bytes: 0,
+                                artifacts_dir: pa_dir,
+                                parent_a: None,
+                                parent_b: None,
+                            });
+                        let pb = residents
+                            .iter()
+                            .find(|r| r.ant_id == pb_id)
+                            .cloned()
+                            .unwrap_or_else(|| ArchiveEntry {
+                                niche: format!("compose:{}", st_b.slug),
+                                lineage: lname.to_string(),
+                                size_bucket: "balanced".to_string(),
+                                ant_id: pb_id,
+                                generation: 2,
+                                checks_passed: 1,
+                                checks_total: 1,
+                                score: st_b.best_score,
+                                check_time_s: 0.0,
+                                artifact_bytes: 0,
+                                artifacts_dir: pb_dir,
+                                parent_a: None,
+                                parent_b: None,
+                            });
+                        (
+                            "compose",
+                            lname,
+                            lguide,
+                            None,
+                            Some((st_a, st_b)),
+                            Some(pa),
+                            Some(pb),
+                            checks,
+                            crit,
+                            prof,
+                            nb,
+                            false,
+                        )
                     } else if idx % 4 == 0 {
-                        // Reserve 25% of ants for deep Macro-Leap (fresh paradigm) or Two-Parent Crossover!
+                        // 25% reserve for deep Macro-Leap (whole-paradigm shift) or archive Crossover
                         if residents.len() >= 2 && idx % 8 == 0 {
                             let pa = best_resident(&g.archive)
                                 .unwrap_or_else(|| residents[(idx * 7) % residents.len()].clone());
@@ -924,18 +1299,17 @@ pub async fn run_evolve(
                                 .find(|r| r.niche != pa.niche)
                                 .cloned()
                                 .unwrap_or_else(|| residents[(idx * 13 + 1) % residents.len()].clone());
-                            ("crossover", lname, lguide, None, Some(pa), Some(pb), checks, crit, nb, false)
+                            ("crossover", lname, lguide, None, None, Some(pa), Some(pb), checks, crit, prof, nb, false)
                         } else {
                             let pa = best_resident(&g.archive)
                                 .unwrap_or_else(|| residents[0].clone());
                             let leap_l = if is_opt { OPT_LINEAGES[3] } else { APP_LINEAGES[3] };
-                            ("macro-leap", leap_l.0, leap_l.1, None, Some(pa), None, checks, crit, nb, false)
+                            ("macro-leap", leap_l.0, leap_l.1, None, None, Some(pa), None, checks, crit, prof, nb, false)
                         }
                     } else if let Some(st) = pick_subtask(&mut g.subtasks) {
-                        // Focused Sub-Task Micro-Ant targeting a specific bottleneck from the Macro Coordinator!
                         let pa = best_resident(&g.archive)
                             .unwrap_or_else(|| residents[(idx * 5) % residents.len()].clone());
-                        ("subtask", lname, lguide, Some(st), Some(pa), None, checks, crit, nb, false)
+                        ("subtask", lname, lguide, Some(st), None, Some(pa), None, checks, crit, prof, nb, false)
                     } else if residents.len() >= 2 && idx % 3 == 0 {
                         let pa = residents[(idx * 7) % residents.len()].clone();
                         let pb_idx = ((idx * 13) + 1) % residents.len();
@@ -944,7 +1318,7 @@ pub async fn run_evolve(
                         } else {
                             residents[pb_idx].clone()
                         };
-                        ("crossover", lname, lguide, None, Some(pa), Some(pb), checks, crit, nb, false)
+                        ("crossover", lname, lguide, None, None, Some(pa), Some(pb), checks, crit, prof, nb, false)
                     } else {
                         let pa = if idx % 2 == 0 {
                             best_resident(&g.archive)
@@ -952,7 +1326,7 @@ pub async fn run_evolve(
                         } else {
                             residents[(idx * 5) % residents.len()].clone()
                         };
-                        ("mutate", lname, lguide, None, Some(pa), None, checks, crit, nb, false)
+                        ("mutate", lname, lguide, None, None, Some(pa), None, checks, crit, prof, nb, false)
                     }
                 }
             };
@@ -963,7 +1337,12 @@ pub async fn run_evolve(
 
             let seed_art_dir = parent_a.as_ref().map(|p| PathBuf::from(&p.artifacts_dir));
             let ref_champ_dir = parent_b.as_ref().map(|p| PathBuf::from(&p.artifacts_dir));
-            let note_footer = "\nWhen finished, end your final response with ONE crisp sentence summarizing: (1) technique tried, (2) measured result/score, and (3) #1 remaining bottleneck (recorded in EXPERIMENTS.md for future ants).";
+            let profile_block = if profile_md.trim().is_empty() {
+                String::new()
+            } else {
+                format!("\n## Measured Champion Profile (`profile.md`)\n{}\n", profile_md.trim())
+            };
+            let note_footer = "\nEnd your final response with ONE crisp sentence: (1) technique tried, (2) measured result/score, (3) #1 remaining bottleneck (logged to EXPERIMENTS.md).";
 
             let brief = match kind {
                 "seed" => format!(
@@ -975,6 +1354,40 @@ pub async fn run_evolve(
                     notebook,
                     note_footer
                 ),
+                "compose" => {
+                    let pa = parent_a.as_ref().unwrap();
+                    let pb = parent_b.as_ref().unwrap();
+                    let (st_a, st_b) = compose_pair.as_ref().unwrap();
+                    let pb_skel = build_symbol_skeleton(Path::new(&pb.artifacts_dir), 1200);
+                    format!(
+                        "Ant {} (COMPONENT COMPOSER — MULTIPLY TWO ORTHOGONAL BREAKTHROUGHS):\n\
+                         - Component A (`{}`, target=`{}`, {}, score={:.3}) is pre-loaded in `$KILN_ARTIFACTS`.\n\
+                         - Component B (`{}`, target=`{}`, {}, score={:.3}) is mounted READ-ONLY at `$KILN_CHAMPION`.\n\
+                         Component B symbol map:\n{}\n\n\
+                         ## YOUR MISSION\n\
+                         Both Component A and Component B independently sped up DIFFERENT bottlenecks! \
+                         Inspect `$KILN_CHAMPION`, cleanly graft Component B's optimization of `{}` onto Component A in `$KILN_ARTIFACTS` \
+                         so BOTH speedups apply simultaneously (`KILN_SCORE` should strictly beat BOTH {:.3} and {:.3}!). \
+                         Verify all checks pass before stopping.{}{}{}{}",
+                        ant_id,
+                        st_a.slug,
+                        st_a.target_symbol,
+                        pa.ant_id,
+                        st_a.best_score.unwrap_or(0.0),
+                        st_b.slug,
+                        st_b.target_symbol,
+                        pb.ant_id,
+                        st_b.best_score.unwrap_or(0.0),
+                        pb_skel,
+                        st_b.target_symbol,
+                        st_a.best_score.unwrap_or(0.0),
+                        st_b.best_score.unwrap_or(0.0),
+                        profile_block,
+                        notebook,
+                        critique,
+                        note_footer
+                    )
+                }
                 "macro-leap" => {
                     let pa = parent_a.as_ref().unwrap();
                     let score_hint = pa
@@ -983,11 +1396,11 @@ pub async fn run_evolve(
                         .unwrap_or_default();
                     format!(
                         "Ant {} (MACRO-LEAP EXPLORER, lineage={}): {}\n\
-                         Current Champion ({}, niche={}) is pre-loaded in $KILN_ARTIFACTS as a starting reference.{}\n\
-                         DO NOT make a minor tweak. Profile first, read the Lab Notebook below so you do NOT repeat failed attempts, \
-                         and execute a bold architectural/algorithmic leap (e.g., radically better algorithm, bit-parallel C/AVX2, zero-copy marshaling). \
-                         Verify all checks pass before stopping.{}{}{}",
-                        ant_id, lineage_name, lineage_guide, pa.ant_id, pa.niche, score_hint, notebook, critique, note_footer
+                         Current Champion ({}, niche={}) is pre-loaded in `$KILN_ARTIFACTS` as a reference.{}\n\
+                         DO NOT make a tiny tweak. Read the measured profile & Lab Notebook below so you don't repeat dead ends, \
+                         and execute a bold architectural/algorithmic paradigm leap (e.g., bit-parallel AVX2 C, CPython C-API zero-copy marshaling, \
+                         asymptotically superior algorithm). Verify all checks pass before stopping.{}{}{}{}",
+                        ant_id, lineage_name, lineage_guide, pa.ant_id, pa.niche, score_hint, profile_block, notebook, critique, note_footer
                     )
                 }
                 "subtask" => {
@@ -995,17 +1408,28 @@ pub async fn run_evolve(
                     let st = assigned_subtask.as_ref().unwrap();
                     let score_hint = pa
                         .score
-                        .map(|s| format!("Current Champion KILN_SCORE={:.4} (higher is better — strictly beat it!).", s))
+                        .map(|s| format!("Current Champion KILN_SCORE={:.4} (strictly beat it!).", s))
+                        .unwrap_or_default();
+                    let share_str = st
+                        .time_share_pct
+                        .map(|p| format!(" (~{:.0}% of runtime)", p))
+                        .unwrap_or_default();
+                    let mc_hint = st
+                        .micro_check
+                        .as_deref()
+                        .map(|p| format!("\nFast component micro-benchmark available at `{}` (run `bash {}` for quick local iteration, then run full `$KILN_INPUTS/checks/` before stopping).", p, p))
                         .unwrap_or_default();
                     format!(
-                        "Ant {} (FOCUSED SUB-TASK `{}` — {}, budget slot {}/{}):\n\
-                         Parent Champion ({}, niche={}, gen={}) is pre-loaded in $KILN_ARTIFACTS. {}\n\n\
-                         ## YOUR ASSIGNED SUB-TASK (Stay laser-focused on THIS bottleneck; do not break unrelated parts)\n\
-                         {}\n\n\
-                         Verify all checks pass before stopping.{}{}{}",
+                        "Ant {} (PROFILE-GUIDED SUB-TASK `{}` — {}{}, target=`{}`, budget {}/{}):\n\
+                         Parent Champion ({}, niche={}, gen={}) is pre-loaded in `$KILN_ARTIFACTS`. {}\n\n\
+                         ## YOUR ASSIGNED COMPONENT BOTTLENECK (Stay laser-focused here; keep other components intact)\n\
+                         {}{}\n\n\
+                         Verify all full checks pass before stopping.{}{}{}{}",
                         ant_id,
                         st.slug,
                         st.title,
+                        share_str,
+                        st.target_symbol,
                         st.ants_spent,
                         st.allocated_ants,
                         pa.ant_id,
@@ -1013,6 +1437,8 @@ pub async fn run_evolve(
                         pa.generation,
                         score_hint,
                         st.directive,
+                        mc_hint,
+                        profile_block,
                         notebook,
                         critique,
                         note_footer
@@ -1033,31 +1459,31 @@ pub async fn run_evolve(
                     };
                     format!(
                         "Ant {} (CROSSOVER, target lineage={}): {}\n\
-                         Parent A ({}, niche={}) is pre-loaded in $KILN_ARTIFACTS.\n\
-                         Parent B ({}, niche={}) is mounted READ-ONLY at $KILN_CHAMPION.{}\n\
+                         Parent A ({}, niche={}) is pre-loaded in `$KILN_ARTIFACTS`.\n\
+                         Parent B ({}, niche={}) is mounted READ-ONLY at `$KILN_CHAMPION`.{}\n\
                          Parent B symbol map:\n{}\n\n\
-                         Graft Parent B's strongest traits into $KILN_ARTIFACTS, verify all checks pass, then stop.{}{}{}",
-                        ant_id, lineage_name, lineage_guide, pa.ant_id, pa.niche, pb.ant_id, pb.niche, score_hint, pb_skel, notebook, critique, note_footer
+                         Graft Parent B's strongest traits into `$KILN_ARTIFACTS`, verify all checks pass, then stop.{}{}{}{}",
+                        ant_id, lineage_name, lineage_guide, pa.ant_id, pa.niche, pb.ant_id, pb.niche, score_hint, pb_skel, profile_block, notebook, critique, note_footer
                     )
                 }
                 _ => {
                     let pa = parent_a.as_ref().unwrap();
                     let score_hint = pa
                         .score
-                        .map(|s| format!("\nCurrent Parent KILN_SCORE={:.4} (higher is better) — measurably beat this score while passing all checks!", s))
+                        .map(|s| format!("\nCurrent Parent KILN_SCORE={:.4} — measurably beat this score while passing all checks!", s))
                         .unwrap_or_default();
                     format!(
                         "Ant {} (MUTATION, target lineage={}): {}\n\
-                         Parent ({}, niche={}, gen={}) is pre-loaded in $KILN_ARTIFACTS.{}\n\
-                         Make ONE focused, meaningful upgrade aligned with '{}' (and fix any failing ratchet checks), verify checks pass, then stop.{}{}{}",
-                        ant_id, lineage_name, lineage_guide, pa.ant_id, pa.niche, pa.generation, score_hint, lineage_name, notebook, critique, note_footer
+                         Parent ({}, niche={}, gen={}) is pre-loaded in `$KILN_ARTIFACTS`.{}\n\
+                         Make ONE focused, meaningful upgrade aligned with '{}', verify checks pass, then stop.{}{}{}{}",
+                        ant_id, lineage_name, lineage_guide, pa.ant_id, pa.niche, pa.generation, score_hint, lineage_name, profile_block, notebook, critique, note_footer
                     )
                 }
             };
 
-            // Deep runway for seed & macro-leap ants; focused runway for sub-task / mutation micro-ants
+            // Deep runway for seed, macro-leap, and compose ants; focused runway for sub-task micro-ants
             let mut my_cfg = cfg_ant;
-            if kind == "seed" || kind == "macro-leap" {
+            if matches!(kind, "seed" | "macro-leap" | "compose") {
                 my_cfg.max_epochs = cfg_full.max_epochs.min(2);
                 my_cfg.max_turns_per_epoch = seed_turns.max(ant_turns);
             }
@@ -1093,7 +1519,6 @@ pub async fn run_evolve(
             let check_time_s: f64 = summary.checks.iter().map(|c| c.duration_s).sum();
             let gen = parent_a.as_ref().map(|p| p.generation + 1).unwrap_or(1);
 
-            // Build concise lab-notebook note from ant's final output or failure reason
             let exp_note = if !summary.final_note.is_empty() {
                 summary.final_note.clone()
             } else if !hard_ok {
@@ -1118,9 +1543,16 @@ pub async fn run_evolve(
             };
 
             let mut trigger_raiser: Option<(usize, PathBuf, Vec<String>)> = None;
-            let mut trigger_macro: Option<(PathBuf, Vec<ExperimentEntry>, usize, bool)> = None;
+            let mut trigger_macro: Option<(usize, PathBuf, Vec<ExperimentEntry>, usize, bool)> = None;
             let mut accepted = false;
-            let assigned_slug = assigned_subtask.as_ref().map(|s| s.slug.clone());
+            let assigned_slug = assigned_subtask
+                .as_ref()
+                .map(|s| s.slug.clone())
+                .or_else(|| {
+                    compose_pair
+                        .as_ref()
+                        .map(|(a, b)| format!("{}+{}", a.slug, b.slug))
+                });
 
             {
                 let mut g = st_arc.lock().await;
@@ -1132,6 +1564,7 @@ pub async fn run_evolve(
 
                 let prev_global_best = best_resident(&g.archive).and_then(|e| e.score);
                 let mut beat_global = false;
+                let mut saved_dst: Option<PathBuf> = None;
 
                 if hard_ok {
                     let beats = match g.archive.get(&niche) {
@@ -1146,6 +1579,7 @@ pub async fn run_evolve(
                         let dst = adir_root.join(&ant_id).join("artifacts");
                         if copy_tree_cow(&art_dir, &dst).is_ok() {
                             accepted = true;
+                            saved_dst = Some(dst.clone());
                             g.accepted_count += 1;
                             if let (Some(ns), Some(os)) = (summary.score, prev_global_best) {
                                 if ns > os {
@@ -1222,14 +1656,35 @@ pub async fn run_evolve(
                     }
                 }
 
-                // Update assigned subtask yield / dead-end streak
-                if let Some(ref slug) = assigned_slug {
-                    if let Some(st) = g.subtasks.iter_mut().find(|s| &s.slug == slug) {
-                        if accepted || beat_global {
+                // Update assigned sub-task record (saving component artifact even if it didn't beat a different niche, so Composer can merge!)
+                if let Some(ref st_info) = assigned_subtask {
+                    if let Some(st) = g.subtasks.iter_mut().find(|s| s.slug == st_info.slug) {
+                        let parent_score = parent_a.as_ref().and_then(|p| p.score);
+                        let beat_parent = match (summary.score, parent_score) {
+                            (Some(ns), Some(ps)) => ns > ps * 1.01,
+                            (Some(_), None) => true,
+                            _ => false,
+                        };
+                        if hard_ok && (accepted || beat_global || beat_parent) {
+                            let is_new_st_best = match (summary.score, st.best_score) {
+                                (Some(ns), Some(os)) => ns > os,
+                                (Some(_), None) => true,
+                                _ => st.best_ant_id.is_none(),
+                            };
                             st.improvements += 1;
                             st.fail_streak = 0;
-                            if let Some(sc) = summary.score {
-                                st.best_score = Some(st.best_score.map(|p| p.max(sc)).unwrap_or(sc));
+                            if is_new_st_best {
+                                let dst = match saved_dst {
+                                    Some(d) => d,
+                                    None => {
+                                        let d = adir_root.join(&ant_id).join("artifacts");
+                                        let _ = copy_tree_cow(&art_dir, &d);
+                                        d
+                                    }
+                                };
+                                st.best_score = summary.score;
+                                st.best_ant_id = Some(ant_id.clone());
+                                st.best_artifacts_dir = Some(dst.display().to_string());
                             }
                         } else {
                             st.fail_streak += 1;
@@ -1237,7 +1692,6 @@ pub async fn run_evolve(
                     }
                 }
 
-                // Append to Shared Lab Notebook (EXPERIMENTS.md)
                 g.experiments.push(ExperimentEntry {
                     ant_id: ant_id.clone(),
                     kind: kind.to_string(),
@@ -1251,7 +1705,7 @@ pub async fn run_evolve(
                     duration_s: summary.duration_s,
                     note: exp_note,
                 });
-                write_experiments_md(&exp_path, &g.experiments, &g.subtasks);
+                write_experiments_md(&exp_path, &g.experiments, &g.subtasks, &g.latest_profile);
 
                 g.genealogy.push(GenealogyEvent {
                     ant_id: ant_id.clone(),
@@ -1271,7 +1725,6 @@ pub async fn run_evolve(
                     duration_s: summary.duration_s,
                 });
 
-                // Trigger Macro Sub-Task Decomposition every `macro_every` completed ants!
                 let rem_ants = total_ants.saturating_sub(g.completed_count);
                 if macro_every > 0
                     && g.completed_count >= g.next_macro_at
@@ -1280,6 +1733,8 @@ pub async fn run_evolve(
                 {
                     if let Some(top) = best_resident(&g.archive) {
                         g.macro_running = true;
+                        g.macro_pass_num += 1;
+                        let pnum = g.macro_pass_num;
                         g.next_macro_at = g.completed_count + macro_every;
                         let is_opt = match nmode_c.as_str() {
                             "opt" => true,
@@ -1287,6 +1742,7 @@ pub async fn run_evolve(
                             _ => g.detected_opt_mode,
                         };
                         trigger_macro = Some((
+                            pnum,
                             PathBuf::from(top.artifacts_dir),
                             g.experiments.clone(),
                             rem_ants,
@@ -1296,39 +1752,55 @@ pub async fn run_evolve(
                 }
             }
 
-            // Macro Sub-Task Coordinator pass (fast LLM call updating subtask queue + ant budgets)
-            if let Some((top_dir, exp_snap, rem_ants, is_opt)) = trigger_macro {
-                let (new_tasks, mtoks) = run_macro_decompose(
+            // Bash-Enabled Macro Profiler pass: measures Champion phases, emits profile.md + micro_checks + subtasks!
+            if let Some((pnum, top_dir, exp_snap, rem_ants, is_opt)) = trigger_macro {
+                let (new_tasks, prof_md, mtoks) = run_macro_profiler(
+                    pnum,
                     &raiser_c,
                     &inp,
                     &top_dir,
+                    &bdir.join(format!("macro-profiler-{:02}", pnum)),
+                    &mc_dir,
+                    &cfg_full,
+                    &teach_c,
                     &exp_snap,
                     rem_ants,
                     is_opt,
                     &anchor_c,
+                    quiet,
                 )
                 .await;
                 let mut g = st_arc.lock().await;
                 g.total_tokens += mtoks;
+                if !prof_md.is_empty() {
+                    g.latest_profile = prof_md;
+                    let _ = fs::write(bdir.join("profile.md"), &g.latest_profile);
+                }
                 if !new_tasks.is_empty() {
                     if !quiet {
                         let slugs: Vec<String> = new_tasks
                             .iter()
-                            .map(|t| format!("{}({})", t.slug, t.allocated_ants))
+                            .map(|t| {
+                                let sh = t
+                                    .time_share_pct
+                                    .map(|p| format!(":{:.0}%", p))
+                                    .unwrap_or_default();
+                                format!("{}{}({})", t.slug, sh, t.allocated_ants)
+                            })
                             .collect();
                         eprintln!(
-                            "[macro] decomposed remaining {} ants -> {}",
+                            "[macro-profiler-{}] decomposed {} remaining ants -> {}",
+                            pnum,
                             rem_ants,
                             slugs.join(", ")
                         );
                     }
-                    // Retire old exhausted/pruned subtasks and install fresh macro plan
                     g.subtasks = new_tasks;
                     let _ = fs::write(
                         bdir.join("subtasks.json"),
                         serde_json::to_string_pretty(&g.subtasks).unwrap_or_default(),
                     );
-                    write_experiments_md(&exp_path, &g.experiments, &g.subtasks);
+                    write_experiments_md(&exp_path, &g.experiments, &g.subtasks, &g.latest_profile);
                 }
                 g.macro_running = false;
             }
@@ -1467,12 +1939,18 @@ pub async fn run_evolve(
             serde_json::to_string_pretty(&st.subtasks).unwrap_or_default(),
         );
     }
-    write_experiments_md(&experiments_path, &st.experiments, &st.subtasks);
+    write_experiments_md(&experiments_path, &st.experiments, &st.subtasks, &st.latest_profile);
 
     let resolved_niche_mode = match niche_mode.as_str() {
         "opt" => "opt".to_string(),
         "app" => "app".to_string(),
-        _ => if st.detected_opt_mode { "opt (auto)".to_string() } else { "app (auto)".to_string() },
+        _ => {
+            if st.detected_opt_mode {
+                "opt (auto)".to_string()
+            } else {
+                "app (auto)".to_string()
+            }
+        }
     };
 
     let summary = EvolveSummary {

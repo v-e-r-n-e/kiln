@@ -856,34 +856,69 @@ mod tests {
 
     #[test]
     fn test_subtask_budget_allocator_prunes_dead_ends() {
-        use crate::evolve::{pick_subtask, SubTask};
+        use crate::evolve::{find_composable_pair, pick_subtask, SubTask};
+        use std::collections::HashSet;
         let mut tasks = vec![
             SubTask {
                 slug: "dead-end".into(),
                 title: "Dead".into(),
+                target_symbol: "threads".into(),
+                time_share_pct: Some(10.0),
                 directive: "try threads".into(),
                 allocated_ants: 4,
                 ants_spent: 2,
                 improvements: 0,
                 fail_streak: 2,
                 best_score: None,
+                best_ant_id: None,
+                best_artifacts_dir: None,
+                micro_check: None,
                 active: true,
             },
             SubTask {
-                slug: "winner".into(),
-                title: "Win".into(),
+                slug: "winner-a".into(),
+                title: "Kernel".into(),
+                target_symbol: "bfs_kernel".into(),
+                time_share_pct: Some(55.0),
                 directive: "bit-parallel C".into(),
                 allocated_ants: 4,
                 ants_spent: 1,
                 improvements: 1,
                 fail_streak: 0,
-                best_score: Some(50.0),
+                best_score: Some(180.0),
+                best_ant_id: Some("ant-0005".into()),
+                best_artifacts_dir: Some("/tmp/a".into()),
+                micro_check: None,
+                active: true,
+            },
+            SubTask {
+                slug: "winner-b".into(),
+                title: "Marshaling".into(),
+                target_symbol: "parse_edges".into(),
+                time_share_pct: Some(35.0),
+                directive: "zero-copy CSR".into(),
+                allocated_ants: 4,
+                ants_spent: 1,
+                improvements: 1,
+                fail_streak: 0,
+                best_score: Some(140.0),
+                best_ant_id: Some("ant-0006".into()),
+                best_artifacts_dir: Some("/tmp/b".into()),
+                micro_check: None,
                 active: true,
             },
         ];
-        let picked = pick_subtask(&mut tasks).expect("should pick active subtask");
-        assert_eq!(picked.slug, "winner");
+        let picked = pick_subtask(&mut tasks).expect("should pick highest-leverage active subtask");
+        assert_eq!(picked.slug, "winner-a");
         assert!(!tasks[0].active, "dead-end subtask with fail_streak>=2 should be pruned");
-        assert_eq!(tasks[1].ants_spent, 2);
+
+        let mut composed = HashSet::new();
+        let pair = find_composable_pair(&tasks, &mut composed).expect("should find orthogonal winners");
+        assert_eq!(pair.0.slug, "winner-a");
+        assert_eq!(pair.1.slug, "winner-b");
+        assert!(
+            find_composable_pair(&tasks, &mut composed).is_none(),
+            "should not re-compose the same ant pair twice"
+        );
     }
 }
