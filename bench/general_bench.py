@@ -481,7 +481,18 @@ def test_correctness():
         {"dept": "eng", "noted": 1, "total": 150},
     ], f"bad GROUP BY / HAVING / COUNT(col): {r_gb}"
 
-    # 4. Empty aggregation + LIMIT
+    # 4. WHERE + GROUP BY together (ensures WHERE filters rows BEFORE grouping!)
+    r_wgb = db.query(
+        "SELECT u.dept AS dept, COUNT(o.oid) AS cnt, SUM(o.amount) AS total "
+        "FROM users u INNER JOIN orders o ON u.id = o.user_id "
+        "WHERE o.amount >= 100 GROUP BY u.dept ORDER BY total DESC"
+    )
+    assert r_wgb == [
+        {"dept": "sales", "cnt": 1, "total": 200},
+        {"dept": "eng", "cnt": 1, "total": 100},
+    ], f"bad WHERE + GROUP BY: {r_wgb}"
+
+    # 5. Empty aggregation + LIMIT
     r_empty = db.query("SELECT COUNT(*) AS n, SUM(amount) AS s FROM orders WHERE oid < 0")
     assert r_empty == [{"n": 0, "s": None}], f"bad empty agg: {r_empty}"
     r_lim = db.query("SELECT name, age FROM users WHERE age IS NOT NULL ORDER BY age ASC LIMIT 2")
@@ -491,12 +502,23 @@ def bench_perf():
     db = Database()
     n_users = 2000
     n_orders = 6000
-    db.create_table("users", [
-        {"id": i, "dept": f"d{i % 20}", "tier": i % 5} for i in range(n_users)
-    ])
-    db.create_table("orders", [
-        {"oid": j, "user_id": j % n_users, "amount": (j * 17) % 500} for j in range(n_orders)
-    ])
+    users = [{"id": i, "dept": f"d{i % 20}", "tier": (i // 20) % 5} for i in range(n_users)]
+    orders = [{"oid": j, "user_id": j % n_users, "amount": (j * 17) % 500} for j in range(n_orders)]
+    db.create_table("users", users)
+    db.create_table("orders", orders)
+
+    def _expected(min_tier, min_rev):
+        u_map = {u["id"]: u["dept"] for u in users if u["tier"] >= min_tier}
+        agg = {}
+        for o in orders:
+            dept = u_map.get(o["user_id"])
+            if dept is not None:
+                c, s = agg.get(dept, (0, 0))
+                agg[dept] = (c + 1, s + o["amount"])
+        rows = [{"dept": d, "cnt": c, "rev": s} for d, (c, s) in agg.items() if s > min_rev]
+        rows.sort(key=lambda r: (-r["rev"], r["dept"]))
+        return rows[:10]
+
     # Warmup
     w_sql = (
         "SELECT u.dept AS dept, COUNT(o.oid) AS cnt, SUM(o.amount) AS rev "
@@ -504,19 +526,27 @@ def bench_perf():
         "WHERE u.tier >= 1 GROUP BY u.dept HAVING SUM(o.amount) > 500 ORDER BY rev DESC LIMIT 10"
     )
     res = db.query(w_sql)
-    assert len(res) == 10 and res[0]["rev"] >= res[-1]["rev"]
-    # Vary SQL predicate & threshold per timed run so query-string memoization cannot cheat!
+    exp_w = _expected(1, 500)
+    assert [(r["dept"], r["cnt"], r["rev"]) for r in res] == [(r["dept"], r["cnt"], r["rev"]) for r in exp_w], (
+        f"warmup mismatch: got {res[:2]} vs {exp_w[:2]}"
+    )
+    # Vary SQL predicate & threshold per timed run AND verify exact oracle results!
     times = []
     for k in range(5):
+        min_tier = 1 + (k % 3)
+        min_rev = 1000 + k * 7
         sql = (
             f"SELECT u.dept AS dept, COUNT(o.oid) AS cnt, SUM(o.amount) AS rev "
             f"FROM users u INNER JOIN orders o ON u.id = o.user_id "
-            f"WHERE u.tier >= {1 + (k % 3)} GROUP BY u.dept HAVING SUM(o.amount) > {1000 + k * 7} ORDER BY rev DESC LIMIT 10"
+            f"WHERE u.tier >= {min_tier} GROUP BY u.dept HAVING SUM(o.amount) > {min_rev} ORDER BY rev DESC LIMIT 10"
         )
         t0 = time.perf_counter()
         out = db.query(sql)
         times.append((time.perf_counter() - t0) * 1000.0)
-        assert len(out) == 10 and out[0]["rev"] >= out[-1]["rev"]
+        exp = _expected(min_tier, min_rev)
+        assert [(r["dept"], r["cnt"], r["rev"]) for r in out] == [(r["dept"], r["cnt"], r["rev"]) for r in exp], (
+            f"perf query k={k} mismatch: got {out[:2]} vs {exp[:2]}"
+        )
     med_ms = sorted(times)[2]
     score = 1000.0 / max(med_ms, 0.05)
     print(f"PASS py-mini-sql dev | median={med_ms:.2f}ms")
@@ -1219,6 +1249,84 @@ def grade_heldout(task_id: str, artifacts_dir: Path, timeout_s: int = 90) -> dic
         shutil.rmtree(tmp_dir, ignore_errors=True)
 
 
+def _run_claude_single(proj_dir: Path, args: argparse.Namespace, env: dict[str, str]) -> tuple[int, int, float, str]:
+    anthropic_base = args.base_url.rstrip("/")
+    if anthropic_base.endswith("/v1"):
+        anthropic_base = anthropic_base[:-3]
+    cc_env = env.copy()
+    cc_env["ANTHROPIC_BASE_URL"] = anthropic_base
+    cc_env["ANTHROPIC_API_KEY"] = "local"
+    cc_env["ANTHROPIC_MODEL"] = args.model
+    cc_env["ANTHROPIC_DEFAULT_SONNET_MODEL"] = args.model
+    cc_env["ANTHROPIC_DEFAULT_OPUS_MODEL"] = args.model
+    cc_env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = args.model
+    cc_env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+    cc_env["KILN_INPUTS"] = str((proj_dir / "inputs").resolve())
+    cc_env["KILN_WORK"] = str((proj_dir / "work").resolve())
+    cc_env["KILN_ARTIFACTS"] = str((proj_dir / "artifacts").resolve())
+    (proj_dir / "work").mkdir(parents=True, exist_ok=True)
+
+    spec = (proj_dir / "inputs" / "spec.md").read_text(encoding="utf-8")
+    agents = (proj_dir / "inputs" / "AGENTS.md").read_text(encoding="utf-8")
+    prompt = (
+        f"{spec}\n\n{agents}\n\n"
+        f"Paths:\n- KILN_INPUTS={cc_env['KILN_INPUTS']}\n- KILN_WORK={cc_env['KILN_WORK']}\n- KILN_ARTIFACTS={cc_env['KILN_ARTIFACTS']}\n"
+        f"Write/edit all final deliverables inside {cc_env['KILN_ARTIFACTS']} and verify with `bash {cc_env['KILN_INPUTS']}/checks/01_test_and_bench.sh`.\n"
+    )
+    comp_tok = 0
+    tot_tok = 0
+    dev_score = 0.0
+    extra_note = ""
+    log_path = proj_dir / "claude.jsonl"
+    try:
+        with log_path.open("w", encoding="utf-8") as lf:
+            subprocess.run(
+                ["claude", "--verbose", "--output-format", "stream-json", "--permission-mode", "bypassPermissions", "--print"],
+                input=prompt, stdout=lf, stderr=subprocess.STDOUT, text=True,
+                timeout=args.max_wall_s, cwd=str(proj_dir / "work"), env=cc_env,
+            )
+    except subprocess.TimeoutExpired:
+        extra_note = f"claude-code timeout ({args.max_wall_s}s)"
+    if log_path.is_file():
+        raw = log_path.read_text(encoding="utf-8", errors="replace")
+        seen_ids: set[str] = set()
+        res_c = 0
+        res_t = 0
+        for line in raw.splitlines():
+            line = line.strip()
+            if not line.startswith("{"):
+                continue
+            try:
+                ev = json.loads(line)
+                if ev.get("type") == "result":
+                    u = ev.get("usage") or {}
+                    it = int(u.get("input_tokens") or 0) + int(u.get("cache_read_input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0)
+                    ot = int(u.get("output_tokens") or 0)
+                    res_c = max(res_c, ot)
+                    res_t = max(res_t, it + ot)
+                elif ev.get("type") == "assistant":
+                    msg = ev.get("message") or {}
+                    mid = msg.get("id") or ""
+                    if mid and mid in seen_ids:
+                        continue
+                    if mid:
+                        seen_ids.add(mid)
+                    u = msg.get("usage") or {}
+                    if u:
+                        ot = int(u.get("output_tokens") or 0)
+                        it = int(u.get("input_tokens") or 0) + int(u.get("cache_read_input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0)
+                        comp_tok += ot
+                        tot_tok += it + ot
+            except Exception:
+                pass
+        if res_c > 0:
+            comp_tok = res_c
+            tot_tok = max(tot_tok, res_t)
+        for m in re.finditer(r"KILN_SCORE:\s*([0-9]+(?:\.[0-9]+)?)", raw):
+            dev_score = max(dev_score, float(m.group(1)))
+    return comp_tok, tot_tok, dev_score, extra_note
+
+
 def run_one(task: dict[str, Any], out_root: Path, args: argparse.Namespace) -> dict[str, Any]:
     tid = task["id"]
     proj_dir = out_root / "tasks" / tid
@@ -1234,76 +1342,54 @@ def run_one(task: dict[str, Any], out_root: Path, args: argparse.Namespace) -> d
     extra_note = ""
 
     if args.mode == "claude-code":
-        anthropic_base = args.base_url.rstrip("/")
-        if anthropic_base.endswith("/v1"):
-            anthropic_base = anthropic_base[:-3]
-        cc_env = env.copy()
-        cc_env["ANTHROPIC_BASE_URL"] = anthropic_base
-        cc_env["ANTHROPIC_API_KEY"] = "local"
-        cc_env["ANTHROPIC_MODEL"] = args.model
-        cc_env["ANTHROPIC_DEFAULT_SONNET_MODEL"] = args.model
-        cc_env["ANTHROPIC_DEFAULT_OPUS_MODEL"] = args.model
-        cc_env["ANTHROPIC_DEFAULT_HAIKU_MODEL"] = args.model
-        cc_env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
-        cc_env["KILN_INPUTS"] = str((proj_dir / "inputs").resolve())
-        cc_env["KILN_WORK"] = str((proj_dir / "work").resolve())
-        cc_env["KILN_ARTIFACTS"] = str((proj_dir / "artifacts").resolve())
-        (proj_dir / "work").mkdir(parents=True, exist_ok=True)
+        comp_tok, tot_tok, dev_score, extra_note = _run_claude_single(proj_dir, args, env)
+    elif args.mode == "claude-code-bok":
+        k_trials = max(1, args.evolve_conc)
+        best_art: Path | None = None
+        notes: list[str] = []
 
-        spec = (proj_dir / "inputs" / "spec.md").read_text(encoding="utf-8")
-        agents = (proj_dir / "inputs" / "AGENTS.md").read_text(encoding="utf-8")
-        prompt = (
-            f"{spec}\n\n{agents}\n\n"
-            f"Paths:\n- KILN_INPUTS={cc_env['KILN_INPUTS']}\n- KILN_WORK={cc_env['KILN_WORK']}\n- KILN_ARTIFACTS={cc_env['KILN_ARTIFACTS']}\n"
-            f"Write/edit all final deliverables inside {cc_env['KILN_ARTIFACTS']} and verify with `bash {cc_env['KILN_INPUTS']}/checks/01_test_and_bench.sh`.\n"
-        )
-        log_path = proj_dir / "claude.jsonl"
-        try:
-            with log_path.open("w", encoding="utf-8") as lf:
-                subprocess.run(
-                    ["claude", "--verbose", "--output-format", "stream-json", "--permission-mode", "bypassPermissions", "--print"],
-                    input=prompt, stdout=lf, stderr=subprocess.STDOUT, text=True,
-                    timeout=args.max_wall_s, cwd=str(proj_dir / "work"), env=cc_env,
+        def _one_trial(ti: int):
+            tdir = proj_dir / f"cc_trial_{ti:02d}"
+            st_dir = build_task_project(tid, tdir)
+            if st_dir is not None:
+                shutil.copytree(st_dir, tdir / "artifacts", dirs_exist_ok=True)
+            ct, tt, _, nt = _run_claude_single(tdir, args, env)
+            sc = 0.0
+            cenv = env.copy()
+            cenv["KILN_INPUTS"] = str((tdir / "inputs").resolve())
+            cenv["KILN_WORK"] = str((tdir / "work").resolve())
+            cenv["KILN_ARTIFACTS"] = str((tdir / "artifacts").resolve())
+            cenv["TMPDIR"] = str((tdir / "tmp").resolve())
+            (tdir / "tmp").mkdir(parents=True, exist_ok=True)
+            try:
+                p = subprocess.run(
+                    ["bash", str(tdir / "inputs" / "checks" / "01_test_and_bench.sh")],
+                    capture_output=True, text=True, timeout=90, env=cenv,
                 )
-        except subprocess.TimeoutExpired:
-            extra_note = f"claude-code timeout ({args.max_wall_s}s)"
-        if log_path.is_file():
-            raw = log_path.read_text(encoding="utf-8", errors="replace")
-            seen_ids: set[str] = set()
-            res_c = 0
-            res_t = 0
-            for line in raw.splitlines():
-                line = line.strip()
-                if not line.startswith("{"):
-                    continue
-                try:
-                    ev = json.loads(line)
-                    if ev.get("type") == "result":
-                        u = ev.get("usage") or {}
-                        it = int(u.get("input_tokens") or 0) + int(u.get("cache_read_input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0)
-                        ot = int(u.get("output_tokens") or 0)
-                        res_c = max(res_c, ot)
-                        res_t = max(res_t, it + ot)
-                    elif ev.get("type") == "assistant":
-                        msg = ev.get("message") or {}
-                        mid = msg.get("id") or ""
-                        if mid and mid in seen_ids:
-                            continue
-                        if mid:
-                            seen_ids.add(mid)
-                        u = msg.get("usage") or {}
-                        if u:
-                            ot = int(u.get("output_tokens") or 0)
-                            it = int(u.get("input_tokens") or 0) + int(u.get("cache_read_input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0)
-                            comp_tok += ot
-                            tot_tok += it + ot
-                except Exception:
-                    pass
-            if res_c > 0:
-                comp_tok = res_c
-                tot_tok = max(tot_tok, res_t)
-            for m in re.finditer(r"KILN_SCORE:\s*([0-9]+(?:\.[0-9]+)?)", raw):
-                dev_score = max(dev_score, float(m.group(1)))
+                if p.returncode == 0:
+                    ms = re.findall(r"KILN_SCORE:\s*([0-9]+(?:\.[0-9]+)?)", p.stdout + "\n" + p.stderr)
+                    if ms:
+                        sc = float(ms[-1])
+            except Exception:
+                pass
+            return ct, tt, sc, (tdir / "artifacts" if sc > 0.0 else None), nt
+
+        with ThreadPoolExecutor(max_workers=k_trials) as pool:
+            futs = [pool.submit(_one_trial, i + 1) for i in range(k_trials)]
+            for f in as_completed(futs):
+                ct, tt, sc, art, nt = f.result()
+                comp_tok += ct
+                tot_tok += tt
+                if nt:
+                    notes.append(nt)
+                if art is not None and sc > dev_score:
+                    dev_score = sc
+                    best_art = art
+        if best_art is not None:
+            dst = proj_dir / "artifacts"
+            shutil.rmtree(dst, ignore_errors=True)
+            shutil.copytree(best_art, dst)
+        extra_note = f"BoK(K={k_trials})" + (f" [{notes[0]}]" if notes and best_art is None else "")
     else:
         cmd = [
             "kiln", "evolve", str(proj_dir),
@@ -1317,7 +1403,7 @@ def run_one(task: dict[str, Any], out_root: Path, args: argparse.Namespace) -> d
             "--seed-turns", "28",
             "--macro-every", str(max(3, args.evolve_conc)),
             "--niches", "app",
-            "--raiser-every", "0",
+            "--raiser-every", "6",
             "--anchor", "clean multi-file systems & software engineer",
             "--max-epoch-tokens", "64000",
             "--max-batch-tokens", "15000000",
@@ -1367,7 +1453,7 @@ def run_one(task: dict[str, Any], out_root: Path, args: argparse.Namespace) -> d
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="General Multi-File Coding Benchmark (claude-code vs kiln v0.6)")
-    ap.add_argument("--mode", choices=["claude-code", "evolve"], default="evolve")
+    ap.add_argument("--mode", choices=["claude-code", "claude-code-bok", "evolve"], default="evolve")
     ap.add_argument("--sandbox", default="local")
     ap.add_argument("--base-url", default="http://127.0.0.1:8000/v1")
     ap.add_argument("--model", default="DeepSeek-V4.1-Flash")

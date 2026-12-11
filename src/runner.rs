@@ -4,8 +4,9 @@
 use std::collections::hash_map::DefaultHasher;
 use std::fs;
 use std::hash::{Hash, Hasher};
-use std::os::unix::fs::PermissionsExt;
+use std::os::unix::fs::{MetadataExt, PermissionsExt};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -47,6 +48,32 @@ pub fn parse_kiln_score(output: &str) -> Option<f64> {
     best
 }
 
+#[derive(Debug, Default)]
+pub struct LiveTokenMeter {
+    pub prompt_tokens: AtomicU64,
+    pub cached_tokens: AtomicU64,
+    pub completion_tokens: AtomicU64,
+    pub total_tokens: AtomicU64,
+}
+
+impl LiveTokenMeter {
+    pub fn record(&self, prompt: u64, cached: u64, completion: u64, total: u64) {
+        self.prompt_tokens.fetch_add(prompt, Ordering::Relaxed);
+        self.cached_tokens.fetch_add(cached, Ordering::Relaxed);
+        self.completion_tokens.fetch_add(completion, Ordering::Relaxed);
+        self.total_tokens.fetch_add(total, Ordering::Relaxed);
+    }
+
+    pub fn snapshot(&self) -> (u64, u64, u64, u64) {
+        (
+            self.prompt_tokens.load(Ordering::Relaxed),
+            self.cached_tokens.load(Ordering::Relaxed),
+            self.completion_tokens.load(Ordering::Relaxed),
+            self.total_tokens.load(Ordering::Relaxed),
+        )
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct RunConfig {
     pub max_epochs: usize,
@@ -55,8 +82,10 @@ pub struct RunConfig {
     pub max_total_tokens: u64,
     pub max_wall_s: Option<u64>,
     pub live_workspace: bool,
+    pub code_mode: bool,
     pub breaker: bool,
     pub max_breaker_rounds: usize,
+    pub live_tokens: Option<Arc<LiveTokenMeter>>,
     pub sandbox: SandboxConfig,
 }
 
@@ -96,9 +125,16 @@ pub fn list_tree(root: &Path, max_files: usize) -> Vec<String> {
     let mut stack = vec![root.to_path_buf()];
     while let Some(dir) = stack.pop() {
         if let Ok(rd) = fs::read_dir(&dir) {
-            let mut entries: Vec<PathBuf> = rd.flatten().map(|e| e.path()).collect();
-            entries.sort();
-            for p in entries {
+            let mut entries: Vec<_> = rd.flatten().collect();
+            entries.sort_by_key(|e| e.path());
+            for e in entries {
+                let Ok(ft) = e.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
+                let p = e.path();
                 let rel = match p.strip_prefix(root) {
                     Ok(r) => r.to_string_lossy().to_string(),
                     Err(_) => continue,
@@ -107,9 +143,9 @@ pub fn list_tree(root: &Path, max_files: usize) -> Vec<String> {
                 if is_ignored_dir_name(fname) {
                     continue;
                 }
-                if p.is_dir() {
+                if ft.is_dir() {
                     stack.push(p);
-                } else if p.is_file() {
+                } else if ft.is_file() {
                     files.push(rel);
                 }
             }
@@ -180,6 +216,12 @@ pub fn build_symbol_skeleton(artifacts_dir: &Path, max_chars: usize) -> String {
             continue;
         }
         let fp = artifacts_dir.join(&rel);
+        let Ok(meta) = fs::symlink_metadata(&fp) else {
+            continue;
+        };
+        if !meta.file_type().is_file() || meta.nlink() > 1 || meta.len() > 1_048_576 {
+            continue;
+        }
         let Ok(raw) = fs::read(&fp) else {
             continue;
         };
@@ -279,6 +321,12 @@ pub fn collect_artifact_snapshot(artifacts_dir: &Path, max_total_chars: usize) -
             continue;
         }
         let fp = artifacts_dir.join(&rel);
+        let Ok(meta) = fs::symlink_metadata(&fp) else {
+            continue;
+        };
+        if !meta.file_type().is_file() || meta.nlink() > 1 || meta.len() > 1_048_576 {
+            continue;
+        }
         let Ok(raw) = fs::read(&fp) else {
             continue;
         };
@@ -296,7 +344,7 @@ pub fn collect_artifact_snapshot(artifacts_dir: &Path, max_total_chars: usize) -
             continue;
         }
         let mut text = String::from_utf8_lossy(&raw).into_owned();
-        let cap = remaining.min(4000);
+        let cap = remaining.min(12_000);
         if text.len() > cap {
             text = format!(
                 "{}\n... [truncated; {} bytes total]",
@@ -672,7 +720,7 @@ pub async fn run_single_with_ref(
         .iter()
         .filter_map(|p| p.file_name().and_then(|s| s.to_str()).map(String::from))
         .collect();
-    let tools = worker_tool_schemas();
+    let tools = worker_tool_schemas(config.code_mode);
     let mut js_seq: usize = 0;
 
     let emit = |msg: &str| {
@@ -741,6 +789,9 @@ pub async fn run_single_with_ref(
                 summary.cached_tokens += resp.cached_tokens;
                 summary.completion_tokens += resp.completion_tokens;
                 summary.total_tokens += resp.total_tokens;
+                if let Some(ref meter) = config.live_tokens {
+                    meter.record(resp.prompt_tokens, resp.cached_tokens, resp.completion_tokens, resp.total_tokens);
+                }
                 // Measure actual conversation context size (prompt_tokens), NOT ephemeral reasoning completion_tokens
                 // which are stripped from subsequent turns and would otherwise cause premature sawtooth resets!
                 let epoch_ctx_tokens = resp.prompt_tokens;

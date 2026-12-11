@@ -10,6 +10,10 @@ use serde_json::{json, Value};
 
 pub const DEFAULT_BASE_URL: &str = "https://api.venice.ai/api/v1";
 pub const DEFAULT_MODEL: &str = "deepseek-v4-1-flash";
+pub const FIREWORKS_BASE_URL: &str = "https://api.fireworks.ai/inference/v1";
+pub const FIREWORKS_DEFAULT_MODEL: &str = "accounts/fireworks/models/deepseek-v4p1-flash-1017";
+pub const OPENROUTER_BASE_URL: &str = "https://openrouter.ai/api/v1";
+pub const OPENROUTER_DEFAULT_MODEL: &str = "deepseek/deepseek-v4.1-flash-1017:nitro";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ToolCall {
@@ -30,6 +34,9 @@ pub struct LLMResponse {
     pub raw_message: Value,
 }
 
+#[cfg(test)]
+type MockChatFn = Arc<dyn Fn(&[Value]) -> Result<LLMResponse> + Send + Sync>;
+
 #[derive(Clone)]
 pub struct LLMClient {
     http: Client,
@@ -37,7 +44,11 @@ pub struct LLMClient {
     pub base_url: String,
     api_key: Arc<String>,
     pub temperature: Option<f64>,
+    pub max_tokens: Option<u64>,
+    pub reasoning_effort: Option<String>,
     max_retries: usize,
+    #[cfg(test)]
+    mock_fn: Option<MockChatFn>,
 }
 
 impl LLMClient {
@@ -63,19 +74,74 @@ impl LLMClient {
         api_key: Option<String>,
         temperature: Option<f64>,
     ) -> Self {
-        let key = api_key
-            .or_else(|| std::env::var("KILN_API_KEY").ok())
-            .or_else(|| std::env::var("VENICE_API_KEY").ok())
-            .or_else(|| std::env::var("OPENAI_API_KEY").ok())
-            .unwrap_or_default();
         let base = base_url.into().trim_end_matches('/').to_string();
+        let key = resolve_api_key(&base, api_key);
         Self {
             http,
             model: model.into(),
             base_url: base,
             api_key: Arc::new(key),
             temperature,
+            max_tokens: None,
+            reasoning_effort: None,
             max_retries: 5,
+            #[cfg(test)]
+            mock_fn: None,
+        }
+    }
+
+    pub fn with_generation_limits(
+        mut self,
+        max_tokens: Option<u64>,
+        reasoning_effort: Option<String>,
+    ) -> Self {
+        self.max_tokens = max_tokens;
+        self.reasoning_effort = reasoning_effort;
+        self
+    }
+
+    #[cfg(test)]
+    pub fn new_mock<F>(model: impl Into<String>, handler: F) -> Self
+    where
+        F: Fn(&[Value]) -> (String, u64, u64) + Send + Sync + 'static,
+    {
+        Self::new_mock_result(model, move |msgs| Ok(handler(msgs)))
+    }
+
+    #[cfg(test)]
+    pub fn new_mock_result<F>(model: impl Into<String>, handler: F) -> Self
+    where
+        F: Fn(&[Value]) -> Result<(String, u64, u64)> + Send + Sync + 'static,
+    {
+        Self::new_mock_full(model, move |msgs| {
+            let (content, prompt_t, comp_t) = handler(msgs)?;
+            Ok(LLMResponse {
+                raw_message: json!({"role": "assistant", "content": content}),
+                content,
+                tool_calls: Vec::new(),
+                prompt_tokens: prompt_t,
+                cached_tokens: 0,
+                completion_tokens: comp_t,
+                total_tokens: prompt_t + comp_t,
+            })
+        })
+    }
+
+    #[cfg(test)]
+    pub fn new_mock_full<F>(model: impl Into<String>, handler: F) -> Self
+    where
+        F: Fn(&[Value]) -> Result<LLMResponse> + Send + Sync + 'static,
+    {
+        Self {
+            http: Client::new(),
+            model: model.into(),
+            base_url: "http://mock.local/v1".to_string(),
+            api_key: Arc::new(String::new()),
+            temperature: None,
+            max_tokens: None,
+            reasoning_effort: None,
+            max_retries: 0,
+            mock_fn: Some(Arc::new(handler)),
         }
     }
 
@@ -86,7 +152,11 @@ impl LLMClient {
             base_url: self.base_url.clone(),
             api_key: self.api_key.clone(),
             temperature,
+            max_tokens: self.max_tokens,
+            reasoning_effort: self.reasoning_effort.clone(),
             max_retries: self.max_retries,
+            #[cfg(test)]
+            mock_fn: self.mock_fn.clone(),
         }
     }
 
@@ -97,7 +167,11 @@ impl LLMClient {
             base_url: self.base_url.clone(),
             api_key: self.api_key.clone(),
             temperature,
+            max_tokens: self.max_tokens,
+            reasoning_effort: self.reasoning_effort.clone(),
             max_retries: self.max_retries,
+            #[cfg(test)]
+            mock_fn: self.mock_fn.clone(),
         }
     }
 
@@ -106,6 +180,11 @@ impl LLMClient {
         let mut req = self.http.get(&url);
         if !self.api_key.is_empty() {
             req = req.bearer_auth(self.api_key.as_str());
+        }
+        if self.base_url.contains("openrouter.ai") {
+            req = req
+                .header("HTTP-Referer", "https://github.com/v-e-r-n-e/kiln")
+                .header("X-Title", "kiln");
         }
         let resp = req.send().await?;
         let status = resp.status();
@@ -132,11 +211,17 @@ impl LLMClient {
         tools: Option<&Value>,
         temperature_override: Option<f64>,
     ) -> Result<LLMResponse> {
+        #[cfg(test)]
+        if let Some(ref f) = self.mock_fn {
+            return f(messages);
+        }
         let is_remote_cloud = self.base_url.contains("venice.ai")
+            || self.base_url.contains("fireworks.ai")
+            || self.base_url.contains("openrouter.ai")
             || self.base_url.contains("openai.com")
             || self.base_url.contains("anthropic.com");
         if self.api_key.is_empty() && is_remote_cloud {
-            bail!("No API key found. Set VENICE_API_KEY (or KILN_API_KEY / OPENAI_API_KEY).");
+            bail!("No API key found. Set FIREWORKS_API_KEY, OPENROUTER_API_KEY, KILN_API_KEY, VENICE_API_KEY, or OPENAI_API_KEY.");
         }
 
         let mut payload = json!({
@@ -150,6 +235,32 @@ impl LLMClient {
         }
         if let Some(temp) = temperature_override.or(self.temperature) {
             payload["temperature"] = json!(temp);
+        }
+        if let Some(mt) = self.max_tokens {
+            if mt > 0 {
+                payload["max_tokens"] = json!(mt);
+            }
+        }
+        if let Some(ref eff) = self.reasoning_effort {
+            let eff_l = eff.trim().to_ascii_lowercase();
+            if !eff_l.is_empty() && eff_l != "default" {
+                if self.base_url.contains("openrouter.ai") {
+                    if eff_l == "none" || eff_l == "off" {
+                        payload["reasoning"] = json!({"enabled": false});
+                    } else if eff_l == "low" {
+                        payload["reasoning"] = json!({"max_tokens": 2048});
+                    } else {
+                        payload["reasoning"] = json!({"effort": eff_l});
+                    }
+                } else if self.base_url.contains("fireworks.ai")
+                    || self.base_url.contains("openai.com")
+                {
+                    payload["reasoning_effort"] = json!(eff_l);
+                } else if eff_l == "none" || eff_l == "off" {
+                    // Local vLLM / SGLang / Flare DeepSeek reasoning toggle
+                    payload["chat_template_kwargs"] = json!({"enable_thinking": false});
+                }
+            }
         }
         if self.base_url.contains("venice.ai") {
             payload["venice_parameters"] = json!({
@@ -165,6 +276,11 @@ impl LLMClient {
             if !self.api_key.is_empty() {
                 req = req.bearer_auth(self.api_key.as_str());
             }
+            if self.base_url.contains("openrouter.ai") {
+                req = req
+                    .header("HTTP-Referer", "https://github.com/v-e-r-n-e/kiln")
+                    .header("X-Title", "kiln");
+            }
             let res = req.send().await;
 
             match res {
@@ -177,12 +293,31 @@ impl LLMClient {
                                 let p: String = body.chars().take(300).collect();
                                 anyhow!("Invalid JSON from {}: {} ({})", url, e, p)
                             })?;
+                        // OpenRouter can return HTTP 200 with an embedded upstream error object instead of choices.
+                        if raw.get("choices").is_none() && raw.get("error").is_some() {
+                            let err_code = raw
+                                .get("error")
+                                .and_then(|e| e.get("code"))
+                                .and_then(|c| c.as_u64())
+                                .unwrap_or(502);
+                            let p: String = body.chars().take(600).collect();
+                            let err = anyhow!("API error ({}) from {}: {}", err_code, url, p);
+                            if matches!(err_code, 429 | 500 | 502 | 503 | 504) && attempt < self.max_retries {
+                                last_err = Some(err);
+                                backoff_sleep(attempt).await;
+                                continue;
+                            }
+                            return Err(err);
+                        }
                         return parse_response(&raw, messages);
                     }
                     let code = status.as_u16();
                     let p: String = body.chars().take(600).collect();
                     let err = anyhow!("HTTP {} from {}: {}", code, url, p);
-                    if matches!(code, 429 | 500 | 502 | 503 | 504) && attempt < self.max_retries {
+                    let transient_in_flight = code == 402 && body.contains("in_flight_budget_exhausted");
+                    if (matches!(code, 429 | 500 | 502 | 503 | 504) || transient_in_flight)
+                        && attempt < self.max_retries
+                    {
                         last_err = Some(err);
                         backoff_sleep(attempt).await;
                         continue;
@@ -201,6 +336,96 @@ impl LLMClient {
 
         Err(last_err.unwrap_or_else(|| anyhow!("Unknown LLM error")))
     }
+}
+
+fn lookup_env_or_dotenv(name: &str) -> Option<String> {
+    if let Ok(v) = std::env::var(name) {
+        let t = v.trim();
+        if !t.is_empty() {
+            return Some(t.to_string());
+        }
+    }
+    // Fallback: check $HOME/.kiln.env, $HOME/.config/secrets/env, and $HOME/.env for non-interactive shells
+    if let Ok(home) = std::env::var("HOME") {
+        for fname in [".kiln.env", ".config/secrets/env", ".env"] {
+            let p = std::path::PathBuf::from(&home).join(fname);
+            if let Ok(raw) = std::fs::read_to_string(p) {
+                for line in raw.lines() {
+                    let s = line.trim().strip_prefix("export ").unwrap_or(line.trim()).trim();
+                    if let Some((k, v)) = s.split_once('=') {
+                        if k.trim() == name {
+                            let val = v.trim().trim_matches('"').trim_matches('\'').trim();
+                            if !val.is_empty() {
+                                return Some(val.to_string());
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn resolve_api_key(base_url: &str, explicit: Option<String>) -> String {
+    if let Some(k) = explicit.filter(|s| !s.trim().is_empty()) {
+        return k;
+    }
+    if base_url.contains("fireworks.ai") {
+        return lookup_env_or_dotenv("FIREWORKS_API_KEY")
+            .or_else(|| lookup_env_or_dotenv("KILN_API_KEY"))
+            .or_else(|| lookup_env_or_dotenv("OPENAI_API_KEY"))
+            .unwrap_or_default();
+    }
+    if base_url.contains("openrouter.ai") {
+        return lookup_env_or_dotenv("OPENROUTER_API_KEY")
+            .or_else(|| lookup_env_or_dotenv("KILN_API_KEY"))
+            .or_else(|| lookup_env_or_dotenv("OPENAI_API_KEY"))
+            .unwrap_or_default();
+    }
+    if base_url.contains("venice.ai") {
+        return lookup_env_or_dotenv("VENICE_API_KEY")
+            .or_else(|| lookup_env_or_dotenv("KILN_API_KEY"))
+            .or_else(|| lookup_env_or_dotenv("OPENAI_API_KEY"))
+            .unwrap_or_default();
+    }
+    // Custom/local base URLs must NEVER inherit an unrelated cloud provider key (Fireworks/OpenRouter/Venice).
+    lookup_env_or_dotenv("KILN_API_KEY")
+        .or_else(|| lookup_env_or_dotenv("OPENAI_API_KEY"))
+        .unwrap_or_default()
+}
+
+pub fn resolve_base_url(cli_base_url: Option<String>) -> String {
+    cli_base_url
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| lookup_env_or_dotenv("KILN_BASE_URL"))
+        .or_else(|| {
+            if lookup_env_or_dotenv("FIREWORKS_API_KEY").is_some() {
+                Some(FIREWORKS_BASE_URL.to_string())
+            } else if lookup_env_or_dotenv("OPENROUTER_API_KEY").is_some()
+                && lookup_env_or_dotenv("VENICE_API_KEY").is_none()
+            {
+                Some(OPENROUTER_BASE_URL.to_string())
+            } else {
+                None
+            }
+        })
+        .unwrap_or_else(|| DEFAULT_BASE_URL.to_string())
+}
+
+pub fn resolve_model(cli_model: Option<String>, resolved_base_url: &str) -> String {
+    cli_model
+        .filter(|s| !s.trim().is_empty())
+        .or_else(|| lookup_env_or_dotenv("KILN_MODEL"))
+        .unwrap_or_else(|| {
+            if resolved_base_url.contains("fireworks.ai") {
+                FIREWORKS_DEFAULT_MODEL.to_string()
+            } else if resolved_base_url.contains("openrouter.ai") {
+                OPENROUTER_DEFAULT_MODEL.to_string()
+            } else {
+                DEFAULT_MODEL.to_string()
+            }
+        })
 }
 
 async fn backoff_sleep(attempt: usize) {
@@ -291,8 +516,9 @@ pub fn parse_response(raw: &Value, messages: &[Value]) -> Result<LLMResponse> {
         total_tokens = prompt_tokens + completion_tokens;
     }
 
-    // Preserve reasoning_content (interleaved thinking) across tool-call turns so reasoning models
-    // (DeepSeek-V3.2/V4.1, etc.) retain working derivations AND preserve server KV-cache prefixes.
+    // Preserve reasoning fields across tool-call turns so reasoning models (DeepSeek-V4.1-Flash, etc.)
+    // on both direct/local servers (`reasoning_content`) and OpenRouter (`reasoning` / `reasoning_details`)
+    // retain working derivations AND preserve server KV-cache prefixes.
     let mut clean_msg = json!({
         "role": "assistant",
         "content": if content.is_empty() { Value::Null } else { Value::String(content.clone()) },
@@ -300,6 +526,16 @@ pub fn parse_response(raw: &Value, messages: &[Value]) -> Result<LLMResponse> {
     if let Some(rc) = msg.get("reasoning_content").and_then(|v| v.as_str()) {
         if !rc.is_empty() {
             clean_msg["reasoning_content"] = Value::String(rc.to_string());
+        }
+    }
+    if let Some(r) = msg.get("reasoning").and_then(|v| v.as_str()) {
+        if !r.is_empty() {
+            clean_msg["reasoning"] = Value::String(r.to_string());
+        }
+    }
+    if let Some(rd) = msg.get("reasoning_details") {
+        if !rd.is_null() {
+            clean_msg["reasoning_details"] = rd.clone();
         }
     }
     if let Some(tcs) = msg.get("tool_calls") {
@@ -360,14 +596,12 @@ pub fn bash_tool_schema() -> Value {
     }])
 }
 
-/// Full general-coding + Code Mode toolset (`kiln` v0.6):
-/// - `bash`: Freehand multi-line bash scripts
-/// - `read_file`: fast line-numbered bounded file read
-/// - `edit_file`: atomic exact-match surgical edit (single or multi-edit)
-/// - `js_eval`: Cloudflare Code Mode JS sandbox with global `kiln` SDK (`read`/`write`/`edit`/`files`/`grep`/`sh`/`check`/`mcp`)
-pub fn worker_tool_schemas() -> Value {
-    json!([
-        {
+/// Worker toolset (`kiln` v0.9):
+/// Default exposes only `bash`, `read_file`, and `edit_file` (zero wasted prompt tokens on unused tools).
+/// Pass `code_mode = true` (`--code-mode`) to also expose `js_eval` (Node.js sandbox with `kiln.*` SDK).
+pub fn worker_tool_schemas(code_mode: bool) -> Value {
+    let mut tools = vec![
+        json!({
             "type": "function",
             "function": {
                 "name": "bash",
@@ -387,8 +621,8 @@ pub fn worker_tool_schemas() -> Value {
                     "required": ["script"]
                 }
             }
-        },
-        {
+        }),
+        json!({
             "type": "function",
             "function": {
                 "name": "read_file",
@@ -412,8 +646,8 @@ pub fn worker_tool_schemas() -> Value {
                     "required": ["path"]
                 }
             }
-        },
-        {
+        }),
+        json!({
             "type": "function",
             "function": {
                 "name": "edit_file",
@@ -453,12 +687,14 @@ pub fn worker_tool_schemas() -> Value {
                     "required": ["path"]
                 }
             }
-        },
-        {
+        }),
+    ];
+    if code_mode {
+        tools.push(json!({
             "type": "function",
             "function": {
                 "name": "js_eval",
-                "description": "Code Mode (Node.js) inside the sandbox with prewired global `kiln` SDK: `kiln.read(path,s,e)`, `kiln.write(path,txt)`, `kiln.edit(path,target,repl)`, `kiln.files(dir)`, `kiln.grep(regex,dir)`, `kiln.sh(cmd,timeout)`, `kiln.check()`, `kiln.mcp(srv,tool,args)`. Supports top-level `await` and `return`. Use to batch multi-file search, edits, filtering, and checks in ONE turn without flooding context.",
+                "description": "Code Mode (Node.js) inside the sandbox with prewired global `kiln` SDK: `kiln.read(path,s,e)`, `kiln.write(path,txt)`, `kiln.edit(path,target,repl)`, `kiln.files(dir)`, `kiln.grep(regex,dir)`, `kiln.sh(cmd,timeout)`, `kiln.check()`, `kiln.mcp(srv,tool,args)`. Supports top-level `await` and `return`.",
                 "parameters": {
                     "type": "object",
                     "properties": {
@@ -474,6 +710,7 @@ pub fn worker_tool_schemas() -> Value {
                     "required": ["code"]
                 }
             }
-        }
-    ])
+        }));
+    }
+    Value::Array(tools)
 }

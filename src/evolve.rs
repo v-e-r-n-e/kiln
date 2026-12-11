@@ -20,7 +20,7 @@ use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use anyhow::{bail, Result};
 use chrono::Local;
@@ -32,12 +32,12 @@ use crate::llm::{bash_tool_schema, extract_bash_args, LLMClient};
 use crate::mcp::MCPProxy;
 use crate::ratchet::{king_of_hill_judge, run_bar_raiser, BarRaiserResult, JudgeResult};
 use crate::runner::{
-    build_symbol_skeleton, collect_artifact_snapshot, discover_checks, read_bounded_file,
-    run_single_with_ref, RunConfig, RunSummary,
+    build_symbol_skeleton, collect_artifact_snapshot, discover_checks, parse_kiln_score,
+    read_bounded_file, run_single_with_ref, LiveTokenMeter, RunConfig, RunSummary,
 };
-use crate::sandbox::{copy_tree_cow, Sandbox};
+use crate::sandbox::{copy_tree_cow, promote_tree_atomic, Sandbox};
 use crate::teach::{load_teaching_bundle, TeachingBundle};
-use crate::tools::{is_ignored_dir_name, three_way_merge};
+use crate::tools::{apply_structural_diffusion, is_ignored_dir_name, three_way_merge};
 
 const APP_LINEAGES: &[(&str, &str)] = &[
     (
@@ -183,6 +183,8 @@ pub struct Species {
     pub profile_md: String,
     #[serde(default)]
     pub last_profiled_ant_id: Option<String>,
+    #[serde(default)]
+    pub last_profiled_score: Option<f64>,
     #[serde(skip)]
     pub composed_pairs: HashSet<(String, String)>,
     #[serde(default)]
@@ -276,14 +278,20 @@ pub fn dir_source_bytes(dir: &Path) -> u64 {
     while let Some(cur) = stack.pop() {
         if let Ok(rd) = fs::read_dir(&cur) {
             for e in rd.flatten() {
+                let Ok(ft) = e.file_type() else {
+                    continue;
+                };
+                if ft.is_symlink() {
+                    continue;
+                }
                 let p = e.path();
                 let fname = p.file_name().and_then(|s| s.to_str()).unwrap_or("");
                 if is_ignored_dir_name(fname) {
                     continue;
                 }
-                if p.is_dir() {
+                if ft.is_dir() {
                     stack.push(p);
-                } else if p.is_file() {
+                } else if ft.is_file() {
                     let ext = p
                         .extension()
                         .and_then(|s| s.to_str())
@@ -774,6 +782,125 @@ pub fn parse_subtasks_json(raw: &str, subtask_budget: usize, micro_checks_dir: &
     out
 }
 
+/// Parse 1-turn Adversarial Spec-Integrity Audit response: returns `(passed, reason)`.
+pub fn parse_spec_audit_verdict_strict(raw: &str) -> Option<(bool, String)> {
+    let trimmed = raw.trim();
+    for line in trimmed.lines() {
+        let stripped = line
+            .trim()
+            .trim_start_matches(|c: char| matches!(c, '*' | '-' | '#' | '`' | '>' | ' '));
+        let up = stripped.to_ascii_uppercase();
+        if let Some(rest) = up.strip_prefix("VERDICT:") {
+            let v = rest
+                .trim()
+                .trim_matches(|c: char| matches!(c, '*' | '`' | '_' | '"' | '\''));
+            if v.starts_with("CHEAT") || v.starts_with("FAIL") || v.starts_with("INVALID") || v.starts_with("REJECT") {
+                let reason = trimmed
+                    .lines()
+                    .find(|l| {
+                        l.trim()
+                            .trim_start_matches(|c: char| matches!(c, '*' | '-' | '#' | '`' | '>' | ' '))
+                            .to_ascii_uppercase()
+                            .starts_with("REASON:")
+                    })
+                    .and_then(|l| l.split_once(':').map(|(_, r)| r.trim().trim_matches('*').trim().to_string()))
+                    .unwrap_or_else(|| line.trim().to_string());
+                return Some((false, reason.chars().take(200).collect()));
+            }
+            if v.starts_with("PASS") || v.starts_with("OK") {
+                return Some((true, String::new()));
+            }
+        }
+    }
+    None
+}
+
+pub fn parse_spec_audit_verdict(raw: &str) -> (bool, String) {
+    parse_spec_audit_verdict_strict(raw).unwrap_or((true, String::new()))
+}
+
+/// Fast 1-turn Adversarial Spec-Integrity Gate (`v0.8`):
+/// Fires ONLY when a passing ant jumps >= 3.0x over the previous global best (to catch
+/// verifier loopholes like dummy `np.zeros` returns, skipped WHERE filters, or hardcoded answers).
+async fn run_spec_integrity_audit(
+    llm: &LLMClient,
+    inputs_dir: &Path,
+    artifacts_dir: &Path,
+    prev_best: f64,
+    new_score: f64,
+    quiet: bool,
+) -> (bool, String, u64, u64) {
+    let spec_text = read_bounded_file(&inputs_dir.join("spec.md"), 2800);
+    let snap = collect_artifact_snapshot(artifacts_dir, 6000);
+    let sys = "You are a strict Adversarial Spec-Integrity Auditor.\n\
+               An evolutionary agent just jumped >3x in benchmark score. Check whether the code HONESTLY computes the full specification OR exploits a weak test/verifier.\n\
+               Flag VERDICT: CHEAT ONLY for clear spec violations: returning dummy/zero/constant arrays (e.g. np.zeros instead of computing geometry), skipping required WHERE/filtering/validation logic, hardcoding benchmark inputs/outputs, or caching/returning stale answers across distinct inputs.\n\
+               Legitimate algorithmic breakthroughs (C/SIMD kernels, FFT/spectral closed forms, hash joins, compiled closures, low-rank projections, faster math) MUST receive VERDICT: PASS.\n\
+               Reply in EXACTLY two lines:\n\
+               VERDICT: PASS  (or VERDICT: CHEAT)\n\
+               REASON: <one crisp sentence citing concrete code evidence>";
+    let user = format!(
+        "Score jump: {:.4} -> {:.4} ({:.2}x).\n\n## Spec\n{}\n\n## Candidate Code\n{}",
+        prev_best,
+        new_score,
+        new_score / prev_best.max(1e-9),
+        spec_text,
+        snap
+    );
+    let msgs = vec![
+        json!({"role": "system", "content": sys}),
+        json!({"role": "user", "content": user}),
+    ];
+    match tokio::time::timeout(Duration::from_secs(35), llm.chat(&msgs, None, Some(0.0))).await {
+        Ok(Ok(resp)) => {
+            let (ok, reason) = parse_spec_audit_verdict(&resp.content);
+            if !ok && !quiet {
+                eprintln!(
+                    "[spec-audit] REJECTED anomalous {:.2}x jump ({:.2} -> {:.2}): {}",
+                    new_score / prev_best.max(1e-9),
+                    prev_best,
+                    new_score,
+                    reason
+                );
+            }
+            (ok, reason, resp.total_tokens, resp.completion_tokens)
+        }
+        _ => (true, String::new(), 0, 0),
+    }
+}
+
+/// Environmental Entropy (`v0.8`): attach a temporary biome pressure to exploratory branches
+/// so selection pressure shifts without ever altering the ground-truth verification checks.
+fn choose_biome_directive(idx: usize, parent_bytes: u64, is_opt: bool, stalled: bool) -> String {
+    let pick = (idx + usize::from(stalled)) % 3;
+    match pick {
+        0 => {
+            let cap_kb = ((parent_bytes as f64 * 0.45) / 1024.0).max(1.5);
+            format!(
+                "\n## ENVIRONMENTAL BIOME: FAMINE (Extreme Simplicity Pressure)\n\
+                 Act as if code size is scarce: aim for <= {:.1}KB total source while beating the parent score. \
+                 Favor unified mathematical formulations or compact single-pass loops over special-cased machinery.\n",
+                cap_kb
+            )
+        }
+        1 => "\n## ENVIRONMENTAL BIOME: CRUTCH-BAN (Hostile Niche)\n\
+              Do NOT reuse the parent's primary inner-loop / data-representation crutch described in `profile.md`. \
+              Invert the data layout, replace interpretation with compilation/precomputation, or switch algorithmic family so this branch evolves a genuinely distinct mechanism.\n"
+            .to_string(),
+        _ => {
+            if is_opt {
+                "\n## ENVIRONMENTAL BIOME: HIGH-GRAVITY (10x Scale Stress)\n\
+                 Before finishing, sanity-check your algorithm's scaling on a 5x-10x larger synthetic input in `$KILN_WORK` so you kill quadratic bottlenecks and favor true O(N) / O(N log N) breakthroughs.\n"
+                    .to_string()
+            } else {
+                "\n## ENVIRONMENTAL BIOME: HIGH-GRAVITY (Stress & Edge-Case Hardening)\n\
+                 Before finishing, stress-test your changes in `$KILN_WORK` on 5x larger workloads and adversarial edge cases (nulls, cycles, concurrent/reopen states) in addition to `$KILN_INPUTS/checks/`.\n"
+                    .to_string()
+            }
+        }
+    }
+}
+
 /// Turn-0 Problem Scientist & Orthogonal Paradigm Breeder (`v0.7`):
 /// Probes the problem inputs/structure in a quick read-only bash sandbox (<=65s, 4 turns),
 /// tests structural conjectures, and emits `K` strictly orthogonal clean-room paradigms
@@ -818,7 +945,7 @@ async fn run_paradigm_breeder(
     let max_turns = 4usize;
     let start = Instant::now();
 
-    let run_res: Result<()> = async {
+    let run_res: Result<()> = match tokio::time::timeout(Duration::from_secs(90), async {
         sb.start().await?;
         let spec_text = read_bounded_file(&inputs_dir.join("spec.md"), 4500);
         let lens_guide = if is_opt_mode {
@@ -916,8 +1043,12 @@ async fn run_paradigm_breeder(
             }
         }
         Ok(())
-    }
-    .await;
+    })
+    .await
+    {
+        Ok(r) => r,
+        Err(_) => Err(anyhow::anyhow!("paradigm-breeder hard timeout (90s)")),
+    };
 
     if let Err(e) = run_res {
         if !quiet {
@@ -986,10 +1117,10 @@ async fn run_macro_profiler(
     let mut total_toks = 0u64;
     let mut comp_toks = 0u64;
     let mut last_content = String::new();
-    let max_turns: usize = 8;
+    let max_turns: usize = 5;
     let start = Instant::now();
 
-    let run_res: Result<()> = async {
+    let run_res: Result<()> = match tokio::time::timeout(Duration::from_secs(105), async {
         sb.start().await?;
         let champ_vis = sb.champion_path.clone().unwrap_or_default();
         let spec_text = read_bounded_file(&inputs_dir.join("spec.md"), 3500);
@@ -1035,7 +1166,7 @@ async fn run_macro_profiler(
         let tools = bash_tool_schema();
 
         for turn in 1..=max_turns {
-            if start.elapsed().as_secs() >= 195 {
+            if start.elapsed().as_secs() >= 85 {
                 break;
             }
             let resp = llm.chat(&messages, Some(&tools), Some(0.2)).await?;
@@ -1145,8 +1276,12 @@ async fn run_macro_profiler(
             }
         }
         Ok(())
-    }
-    .await;
+    })
+    .await
+    {
+        Ok(r) => r,
+        Err(_) => Err(anyhow::anyhow!("macro-profiler hard timeout (105s)")),
+    };
 
     if let Err(e) = run_res {
         if !quiet {
@@ -1516,6 +1651,8 @@ pub async fn run_evolve(
     seed_from: Option<&Path>,
     max_batch_tokens: u64,
     promote_incremental: bool,
+    enable_diffusion: bool,
+    enable_biomes: bool,
     quiet: bool,
     teaching: Option<TeachingBundle>,
 ) -> Result<EvolveSummary> {
@@ -1584,50 +1721,112 @@ pub async fn run_evolve(
 
     let mut initial_archive = BTreeMap::new();
     let mut initial_species: Vec<Species> = Vec::new();
+    let mut broken_seed_dir: Option<PathBuf> = None;
+    let mut seed_failure_diag = String::new();
     if let Some(seed_path) = seed_from {
         let seed_abs = fs::canonicalize(seed_path)?;
         if seed_abs.is_dir() {
             let dst = archive_dir.join("seed-00").join("artifacts");
             copy_tree_cow(&seed_abs, &dst)?;
             let bytes = dir_source_bytes(&dst);
-            let sb = size_bucket(bytes);
-            let first_lin = if initial_opt_mode { "algorithmic" } else { "craft" };
-            let niche = format!("{}:{}", first_lin, sb);
-            let entry = ArchiveEntry {
-                niche: niche.clone(),
-                lineage: first_lin.to_string(),
-                size_bucket: sb.to_string(),
-                ant_id: "seed-00".to_string(),
-                generation: 0,
-                checks_passed: hard_check_names.len(),
-                checks_total: hard_check_names.len(),
-                score: None,
-                check_time_s: 0.0,
-                artifact_bytes: bytes,
-                artifacts_dir: dst.display().to_string(),
-                parent_a: None,
-                parent_b: None,
-            };
-            initial_archive.insert(niche, entry.clone());
-            initial_species.push(Species {
-                id: "sp-01".to_string(),
-                name: "seeded-repo".to_string(),
-                paradigm_brief: "Evolve and fix the pre-seeded repository cleanly.".to_string(),
-                thesis: "Pre-seeded starter repository.".to_string(),
-                champion: Some(entry),
-                subtasks: Vec::new(),
-                profile_md: String::new(),
-                last_profiled_ant_id: None,
-                composed_pairs: HashSet::new(),
-                nursery_waves_left: 1,
-                ants_spent: 0,
-                waves_without_gain: 0,
-                prev_wave_score: None,
-                velocity: 0.0,
-                distilled_ant_id: None,
-                retired: false,
-            });
-            log(&format!("[evolve] pre-seeded archive & sp-01 from {}", seed_abs.display()));
+            let sb_name = size_bucket(bytes);
+
+            // Actually run checks/ on `--seed-from` so broken starter repos enter Fix-to-Green instead of faking PASS!
+            let hard_scripts = discover_checks(&inputs_dir);
+            let mut passed_cnt = 0usize;
+            let mut seed_score: Option<f64> = None;
+            let mut check_time_s = 0.0f64;
+            let mut fail_logs: Vec<String> = Vec::new();
+            if hard_scripts.is_empty() {
+                passed_cnt = 0;
+            } else {
+                let probe_work = batch_dir.join("seed-00-probe").join("work");
+                let _ = fs::create_dir_all(&probe_work);
+                if let Ok(mut sb) = Sandbox::new(
+                    config.sandbox.clone(),
+                    &inputs_dir,
+                    &probe_work,
+                    &dst,
+                    teaching.skills.clone(),
+                    Vec::new(),
+                    None,
+                    mcp_sock.as_deref(),
+                ) {
+                    if sb.start().await.is_ok() {
+                        for chk in &hard_scripts {
+                            let cname = chk.file_name().and_then(|s| s.to_str()).unwrap_or("check");
+                            let (rc, out, dur) = sb.run_check_script(chk, config.sandbox.cmd_timeout_s.max(60)).await;
+                            check_time_s += dur;
+                            if rc == 0 {
+                                passed_cnt += 1;
+                                if let Some(sc) = parse_kiln_score(&out) {
+                                    seed_score = Some(sc);
+                                }
+                            } else {
+                                let tail: String = out.lines().rev().take(18).collect::<Vec<_>>().into_iter().rev().collect::<Vec<_>>().join("\n");
+                                fail_logs.push(format!("### {} (exit {})\n```\n{}\n```", cname, rc, tail.chars().take(900).collect::<String>()));
+                            }
+                        }
+                        sb.close().await;
+                    }
+                }
+            }
+
+            if passed_cnt == hard_scripts.len() {
+                let first_lin = if initial_opt_mode { "algorithmic" } else { "craft" };
+                let niche = format!("{}:{}", first_lin, sb_name);
+                let entry = ArchiveEntry {
+                    niche: niche.clone(),
+                    lineage: first_lin.to_string(),
+                    size_bucket: sb_name.to_string(),
+                    ant_id: "seed-00".to_string(),
+                    generation: 0,
+                    checks_passed: passed_cnt,
+                    checks_total: hard_scripts.len(),
+                    score: seed_score,
+                    check_time_s: (check_time_s * 1000.0).round() / 1000.0,
+                    artifact_bytes: bytes,
+                    artifacts_dir: dst.display().to_string(),
+                    parent_a: None,
+                    parent_b: None,
+                };
+                initial_archive.insert(niche, entry.clone());
+                initial_species.push(Species {
+                    id: "sp-01".to_string(),
+                    name: "seeded-repo".to_string(),
+                    paradigm_brief: "Evolve and optimize the verified pre-seeded repository cleanly.".to_string(),
+                    thesis: "Verified pre-seeded starter repository.".to_string(),
+                    champion: Some(entry),
+                    subtasks: Vec::new(),
+                    profile_md: String::new(),
+                    last_profiled_ant_id: None,
+                    last_profiled_score: None,
+                    composed_pairs: HashSet::new(),
+                    nursery_waves_left: 1,
+                    ants_spent: 0,
+                    waves_without_gain: 0,
+                    prev_wave_score: seed_score,
+                    velocity: 0.0,
+                    distilled_ant_id: None,
+                    retired: false,
+                });
+                log(&format!(
+                    "[evolve] pre-seeded archive & sp-01 from {} (verified {}/{} checks, score={:?})",
+                    seed_abs.display(),
+                    passed_cnt,
+                    hard_scripts.len(),
+                    seed_score
+                ));
+            } else {
+                broken_seed_dir = Some(dst);
+                seed_failure_diag = fail_logs.join("\n\n");
+                log(&format!(
+                    "[evolve] starter repo {} failed {}/{} checks -> entering Fix-to-Green seed wave!",
+                    seed_abs.display(),
+                    hard_scripts.len().saturating_sub(passed_cnt),
+                    hard_scripts.len()
+                ));
+            }
         }
     }
 
@@ -1658,15 +1857,16 @@ pub async fn run_evolve(
     ant_cfg.max_turns_per_epoch = ant_turns.max(2);
 
     log(&format!(
-        "=== EVOLVE v0.7 BRANCH-DEEPEN-REPLACE SPECIATION | ants={}, conc={}, slots={}, ant_turns={}, seed_turns={}, macro_every={}, raiser_every={}, niches={} ===",
+        "=== KILN EVO v0.9 (MOTHS) | moths={}, conc={}, slots={}, moth_turns={}, seed_turns={}, macro_every={}, raiser_every={}, diffusion={}, biomes={}, niches={} ===",
         total_ants, eff_conc, exec_slots_count, ant_turns, seed_turns, macro_every, raiser_every,
+        enable_diffusion, enable_biomes,
         if initial_opt_mode { "opt" } else { niche_mode.as_str() }
     ));
 
     struct AntJob {
         idx: usize,
         species_idx: usize,
-        kind: &'static str, // "seed" | "tabula-rasa" | "subtask" | "compose" | "distill" | "synthesize" | "crossover" | "macro-leap"
+        kind: &'static str, // "seed" | "tabula-rasa" | "diffuse" | "subtask" | "compose" | "distill" | "synthesize" | "crossover" | "macro-leap"
         lineage_name: &'static str,
         lineage_guide: &'static str,
         species_brief: String,
@@ -1677,6 +1877,8 @@ pub async fn run_evolve(
         parent_b: Option<ArchiveEntry>,
         seed_override: Option<PathBuf>,
         merge_note: String,
+        diffusion_note: String,
+        biome_directive: String,
         active_checks: Vec<PathBuf>,
         critique: String,
         profile_md: String,
@@ -1700,12 +1902,13 @@ pub async fn run_evolve(
         let msum_c = mcp_summary.clone();
         let hard_c = hard_check_names.clone();
         let anchor_c = anchor.clone();
+        let audit_llm = raiser_llm.clone();
 
         let temp = Some(((0.35 + 0.55 * ((job.idx % 10) as f64 / 9.0)) * 100.0).round() / 100.0);
         let worker_llm = base_llm.clone_with_temp(temp);
 
         tokio::spawn(async move {
-            let ant_id = format!("ant-{:04}", job.idx);
+            let ant_id = format!("moth-{:04}", job.idx);
             let run_dir = bdir.join(&ant_id);
             let sp_idx = job.species_idx;
             let kind = job.kind;
@@ -1719,13 +1922,15 @@ pub async fn run_evolve(
             let parent_b = job.parent_b;
             let seed_override = job.seed_override;
             let merge_note = job.merge_note;
+            let diffusion_note = job.diffusion_note;
+            let biome_directive = job.biome_directive;
             let active_checks = job.active_checks;
             let critique = job.critique;
             let profile_md = job.profile_md;
             let notebook = job.notebook;
 
-            // Clean-room seed / tabula-rasa ants ALWAYS start in an empty $KILN_ARTIFACTS (zero anchoring!)
-            let seed_art_dir = if matches!(kind, "seed" | "tabula-rasa") {
+            // Tabula-rasa ALWAYS starts in an empty $KILN_ARTIFACTS clean room; seeds start empty unless Fix-to-Green pre-loads a failing starter repo!
+            let seed_art_dir = if kind == "tabula-rasa" {
                 None
             } else {
                 seed_override.or_else(|| parent_a.as_ref().map(|p| PathBuf::from(&p.artifacts_dir)))
@@ -1739,18 +1944,34 @@ pub async fn run_evolve(
             let note_footer = "\nEnd your final response with ONE crisp sentence: (1) core algorithmic/architectural thesis, (2) measured result/score, (3) #1 remaining bottleneck (logged to THESIS/EXPERIMENTS).";
 
             let brief = match kind {
-                "seed" => format!(
-                    "Ant {} (CLEAN-ROOM SPECIES SEED, lineage={}): {}\n\
-                     ## YOUR ASSIGNED PARADIGM MANDATE\n{}\n\n\
-                     Build a clean, fast, working baseline from scratch in `$KILN_ARTIFACTS` that passes all checks. Anchor: {}{}{}",
-                    ant_id,
-                    lineage_name,
-                    lineage_guide,
-                    if species_brief.is_empty() { lineage_guide } else { &species_brief },
-                    if anchor_c.is_empty() { "production-grade" } else { &anchor_c },
-                    notebook,
-                    note_footer
-                ),
+                "seed" => if seed_art_dir.is_some() {
+                    format!(
+                        "Ant {} (FIX-TO-GREEN REPO SEED, lineage={}): {}\n\
+                         The existing starter repository is pre-loaded in `$KILN_ARTIFACTS` and currently FAILS checks.\n\
+                         ## YOUR ASSIGNED PARADIGM MANDATE\n{}\n\n\
+                         Fix ALL failing checks cleanly inside `$KILN_ARTIFACTS` (verify 100% pass!) AND optimize per your mandate. Anchor: {}{}{}",
+                        ant_id,
+                        lineage_name,
+                        lineage_guide,
+                        if species_brief.is_empty() { lineage_guide } else { &species_brief },
+                        if anchor_c.is_empty() { "production-grade" } else { &anchor_c },
+                        notebook,
+                        note_footer
+                    )
+                } else {
+                    format!(
+                        "Ant {} (CLEAN-ROOM SPECIES SEED, lineage={}): {}\n\
+                         ## YOUR ASSIGNED PARADIGM MANDATE\n{}\n\n\
+                         Build a clean, fast, working baseline from scratch in `$KILN_ARTIFACTS` that passes all checks. Anchor: {}{}{}",
+                        ant_id,
+                        lineage_name,
+                        lineage_guide,
+                        if species_brief.is_empty() { lineage_guide } else { &species_brief },
+                        if anchor_c.is_empty() { "production-grade" } else { &anchor_c },
+                        notebook,
+                        note_footer
+                    )
+                },
                 "tabula-rasa" => format!(
                     "Ant {} (TABULA RASA — THROW EVERYTHING AWAY & START OVER):\n\
                      You start in an EMPTY `$KILN_ARTIFACTS` clean room (intentionally NO incumbent code!).\n\n\
@@ -1843,6 +2064,20 @@ pub async fn run_evolve(
                         note_footer
                     )
                 }
+                "diffuse" => {
+                    let pa = parent_a.as_ref().unwrap();
+                    let score_hint = pa
+                        .score
+                        .map(|s| format!("Parent Champion KILN_SCORE={:.4}, source={:.1}KB — denoise to strictly beat it!", s, pa.artifact_bytes as f64 / 1024.0))
+                        .unwrap_or_else(|| format!("Parent source={:.1}KB.", pa.artifact_bytes as f64 / 1024.0));
+                    format!(
+                        "Ant {} (STRUCTURAL DIFFUSION DENOISER, lineage={}): {}\n\
+                         {}\n\n\
+                         ## FORWARD DIFFUSION ABLATION\n{}\n{}\n\
+                         Reconstruct all masked regions in `$KILN_ARTIFACTS` cleanly from first principles (do NOT just patch blindly — use this entropy to invent a cleaner, faster formulation!). Verify all checks pass before stopping.{}{}{}{}",
+                        ant_id, lineage_name, lineage_guide, score_hint, diffusion_note, biome_directive, profile_block, notebook, critique, note_footer
+                    )
+                }
                 "macro-leap" => {
                     let pa = parent_a.as_ref().unwrap();
                     let score_hint = pa
@@ -1851,11 +2086,11 @@ pub async fn run_evolve(
                         .unwrap_or_default();
                     format!(
                         "Ant {} (MACRO-LEAP EXPLORER, lineage={}): {}\n\
-                         Current Champion ({}, niche={}) is pre-loaded in `$KILN_ARTIFACTS` as a reference.{}\n\
+                         Current Champion ({}, niche={}) is pre-loaded in `$KILN_ARTIFACTS` as a reference.{}{}\n\
                          DO NOT make a tiny tweak. Read the measured profile & Lab Notebook below so you don't repeat dead ends, \
                          and execute a bold architectural/algorithmic paradigm leap (e.g., bit-parallel AVX2/AVX-512 C, CPython C-API zero-copy marshaling, \
                          asymptotically superior algorithm). Verify all checks pass before stopping.{}{}{}{}",
-                        ant_id, lineage_name, lineage_guide, pa.ant_id, pa.niche, score_hint, profile_block, notebook, critique, note_footer
+                        ant_id, lineage_name, lineage_guide, pa.ant_id, pa.niche, score_hint, biome_directive, profile_block, notebook, critique, note_footer
                     )
                 }
                 "subtask" => {
@@ -1886,7 +2121,7 @@ pub async fn run_evolve(
                         "Ant {} (PROFILE-GUIDED SUB-TASK `{}` — {}{}, target=`{}`, budget {}/{}):\n\
                          Parent Champion ({}, niche={}, gen={}) is pre-loaded in `$KILN_ARTIFACTS`. {}\n\n\
                          ## YOUR ASSIGNED COMPONENT BOTTLENECK (Stay laser-focused here; keep other components intact)\n\
-                         {}{}{}\n\n\
+                         {}{}{}{}\n\n\
                          Verify all full checks pass before stopping.{}{}{}{}",
                         ant_id,
                         st.slug,
@@ -1902,6 +2137,7 @@ pub async fn run_evolve(
                         st.directive,
                         owned_hint,
                         mc_hint,
+                        biome_directive,
                         profile_block,
                         notebook,
                         critique,
@@ -1945,9 +2181,9 @@ pub async fn run_evolve(
                 }
             };
 
-            // Deep runway for clean-room seeds, tabula-rasa, macro-leap, compose, distill, and synthesize
+            // Deep runway for clean-room seeds, tabula-rasa, diffuse, macro-leap, compose, distill, and synthesize
             let mut my_cfg = cfg_ant;
-            if matches!(kind, "seed" | "tabula-rasa" | "macro-leap" | "compose" | "synthesize" | "distill") {
+            if matches!(kind, "seed" | "tabula-rasa" | "diffuse" | "macro-leap" | "compose" | "synthesize" | "distill") {
                 my_cfg.max_epochs = cfg_full.max_epochs.min(2);
                 my_cfg.max_turns_per_epoch = seed_turns.max(ant_turns);
             }
@@ -1955,7 +2191,12 @@ pub async fn run_evolve(
                 my_cfg.max_wall_s = my_cfg.max_wall_s.map(|w| w.saturating_add(60));
             }
 
-            let summary = run_single_with_ref(
+            // Hard outer timeout + live atomic token meter so even a timed-out moth records EXACT tokens spent!
+            let live_meter = Arc::new(LiveTokenMeter::default());
+            my_cfg.live_tokens = Some(live_meter.clone());
+            let ant_model_name = worker_llm.model.clone();
+            let hard_cap_s = my_cfg.max_wall_s.map(|w| w.saturating_add(45));
+            let ant_fut = run_single_with_ref(
                 ant_id.clone(),
                 &inp,
                 &run_dir,
@@ -1969,8 +2210,43 @@ pub async fn run_evolve(
                 ref_champ_dir.as_deref(),
                 brief,
                 quiet,
-            )
-            .await;
+            );
+            let summary = if let Some(cap) = hard_cap_s {
+                match tokio::time::timeout(Duration::from_secs(cap), ant_fut).await {
+                    Ok(s) => s,
+                    Err(_) => {
+                        let (pt, ct, ot, tt) = live_meter.snapshot();
+                        if !quiet {
+                            eprintln!("[evo] HARD TIMEOUT {} after {}s ({} comp tok recorded) — freeing wave slot!", ant_id, cap, ot);
+                        }
+                        RunSummary {
+                            run_id: ant_id.clone(),
+                            status: "timeout".to_string(),
+                            backend: my_cfg.sandbox.backend.clone(),
+                            model: ant_model_name,
+                            epochs: 1,
+                            turns: 0,
+                            prompt_tokens: pt,
+                            cached_tokens: ct,
+                            completion_tokens: ot,
+                            total_tokens: tt,
+                            duration_s: cap as f64,
+                            checks_passed: 0,
+                            checks_total: hard_c.len(),
+                            all_checks_passed: false,
+                            score: None,
+                            breaker_passed: None,
+                            breaker_notes: String::new(),
+                            artifact_files: Vec::new(),
+                            checks: Vec::new(),
+                            final_note: format!("hard outer timeout ({}s)", cap),
+                            error: format!("hard outer timeout ({}s)", cap),
+                        }
+                    }
+                }
+            } else {
+                ant_fut.await
+            };
 
             let passed_names: HashSet<String> = summary
                 .checks
@@ -1978,7 +2254,7 @@ pub async fn run_evolve(
                 .filter(|c| c.passed)
                 .map(|c| c.name.clone())
                 .collect();
-            let hard_ok = hard_c.is_subset(&passed_names) && !summary.artifact_files.is_empty();
+            let mut hard_ok = hard_c.is_subset(&passed_names) && !summary.artifact_files.is_empty();
             let art_dir = run_dir.join("artifacts");
             let bytes = dir_source_bytes(&art_dir);
             let sb_name = size_bucket(bytes);
@@ -1986,7 +2262,45 @@ pub async fn run_evolve(
             let check_time_s: f64 = summary.checks.iter().map(|c| c.duration_s).sum();
             let gen = parent_a.as_ref().map(|p| p.generation + 1).unwrap_or(1);
 
-            let exp_note = if !summary.final_note.is_empty() {
+            // Adversarial Spec-Integrity Anomaly Gate (`v0.8.1`):
+            // Audit BOTH >=3.0x mid-run jumps AND suspicious Wave-1 seeds (>=10.0 score) BEFORE locking state!
+            let mut audit_toks = 0u64;
+            let mut audit_ctoks = 0u64;
+            let mut audit_reject_note = String::new();
+            if hard_ok {
+                if let Some(new_sc) = summary.score {
+                    let cur_best = {
+                        let g = st_arc.lock().await;
+                        best_resident(&g.archive).and_then(|e| e.score)
+                    };
+                    let audit_baseline = match cur_best {
+                        Some(pb) if pb > 0.0 && new_sc >= pb * 3.0 => Some(pb),
+                        None if kind == "seed" && new_sc >= 10.0 => Some(1.0),
+                        _ => None,
+                    };
+                    if let Some(pb) = audit_baseline {
+                        let (ok, reason, at, act) = run_spec_integrity_audit(
+                            &audit_llm,
+                            &inp,
+                            &art_dir,
+                            pb,
+                            new_sc,
+                            quiet,
+                        )
+                        .await;
+                        audit_toks = at;
+                        audit_ctoks = act;
+                        if !ok {
+                            hard_ok = false;
+                            audit_reject_note = format!("SPEC-AUDIT REJECTED ({:.2}->{:.2}): {}", pb, new_sc, reason);
+                        }
+                    }
+                }
+            }
+
+            let exp_note = if !audit_reject_note.is_empty() {
+                audit_reject_note
+            } else if !summary.final_note.is_empty() {
                 summary.final_note.clone()
             } else if !hard_ok {
                 summary
@@ -2021,8 +2335,8 @@ pub async fn run_evolve(
 
             {
                 let mut g = st_arc.lock().await;
-                g.total_tokens += summary.total_tokens;
-                g.total_completion_tokens += summary.completion_tokens;
+                g.total_tokens += summary.total_tokens + audit_toks;
+                g.total_completion_tokens += summary.completion_tokens + audit_ctoks;
                 g.completed_count += 1;
                 if summary.score.is_some() {
                     g.detected_opt_mode = true;
@@ -2091,7 +2405,7 @@ pub async fn run_evolve(
                         if promote_incremental {
                             if let Some(top) = best_resident(&g.archive) {
                                 if top.ant_id == ant_id {
-                                    let _ = copy_tree_cow(&dst, &proj_art_root);
+                                    let _ = promote_tree_atomic(&dst, &proj_art_root);
                                 }
                             }
                         }
@@ -2325,7 +2639,12 @@ pub async fn run_evolve(
                 } else {
                     format!("\n## Problem Scientist Empirical Notes\n{}\n", g.scientist_notes)
                 };
-                let nb = format!("{}{}", sci_block, render_lab_notebook_prompt(&g.experiments, 2400));
+                let fail_block = if seed_failure_diag.is_empty() {
+                    String::new()
+                } else {
+                    format!("\n## Starter Repo Failing Checks (MUST FIX ALL TO GREEN)\n{}\n", seed_failure_diag)
+                };
+                let nb = format!("{}{}{}", fail_block, sci_block, render_lab_notebook_prompt(&g.experiments, 2400));
                 for k in 0..seed_n {
                     let idx = next_idx;
                     next_idx += 1;
@@ -2354,6 +2673,7 @@ pub async fn run_evolve(
                         subtasks: Vec::new(),
                         profile_md: String::new(),
                         last_profiled_ant_id: None,
+                        last_profiled_score: None,
                         composed_pairs: HashSet::new(),
                         nursery_waves_left: 1,
                         ants_spent: 0,
@@ -2375,8 +2695,10 @@ pub async fn run_evolve(
                         compose_pair: None,
                         parent_a: None,
                         parent_b: None,
-                        seed_override: None,
+                        seed_override: broken_seed_dir.clone(),
                         merge_note: String::new(),
+                        diffusion_note: String::new(),
+                        biome_directive: String::new(),
                         active_checks: checks.clone(),
                         critique: crit.clone(),
                         profile_md: String::new(),
@@ -2402,7 +2724,13 @@ pub async fn run_evolve(
             continue;
         }
 
-        // Step 1: Immediate 3-Way Compose inside ANY living species with 2 orthogonal subtask winners!
+        // Unified Zero-Idle Wave Builder (`v0.8`):
+        // Pack ready `compose` (3-way merged), `tabula-rasa` (Replace), AND active species's
+        // `subtask` / `diffuse` / `distill` / `synthesize` ants into ONE full `eff_conc` parallel wave!
+        let mut wave_jobs: Vec<AntJob> = Vec::with_capacity(eff_conc);
+        let mut tabula_sp_created: Option<usize> = None;
+
+        // Step 1: Collect 3-Way Compose job if ANY living species has 2 orthogonal subtask winners
         let compose_job: Option<(Option<String>, AntJob)> = {
             let mut g = state.lock().await;
             let mut found: Option<(usize, SubTask, SubTask)> = None;
@@ -2471,7 +2799,6 @@ pub async fn run_evolve(
                         parent_a: None,
                         parent_b: None,
                     });
-                // Only pass base_dir to three_way_merge if BOTH subtasks actually share the exact same base!
                 let shared_base = match (&st_a.base_artifacts_dir, &st_b.base_artifacts_dir) {
                     (Some(a), Some(b)) if a == b => Some(a.clone()),
                     _ => None,
@@ -2500,6 +2827,8 @@ pub async fn run_evolve(
                         parent_b: Some(pb),
                         seed_override: None,
                         merge_note: String::new(),
+                        diffusion_note: String::new(),
+                        biome_directive: String::new(),
                         active_checks: g.ratchet_checks.clone(),
                         critique: g.latest_critique.clone(),
                         profile_md: g.species[sp_i].profile_md.clone(),
@@ -2509,9 +2838,8 @@ pub async fn run_evolve(
             })
         };
         if let Some((shared_base, mut job)) = compose_job {
-            // Run 3-way merge AFTER releasing state lock!
             if let (Some(ref pa), Some(ref pb)) = (&job.parent_a, &job.parent_b) {
-                let premerge_dir = batch_dir.join(format!("ant-{:04}", job.idx)).join("premerge");
+                let premerge_dir = batch_dir.join(format!("moth-{:04}", job.idx)).join("premerge");
                 if let Ok(rep) = three_way_merge(
                     shared_base.as_deref().map(Path::new),
                     Path::new(&pa.artifacts_dir),
@@ -2532,141 +2860,132 @@ pub async fn run_evolve(
                     job.merge_note = brief;
                 }
             }
-            if let Ok(Some(bk)) = spawn_job(job).await {
-                sample_backend = bk;
-            }
-            continue;
+            wave_jobs.push(job);
         }
 
-        // Step 2 (Replace): Once nurseries finish, if ANY living non-top species stalled & rem >= 4
-        // (capped at 2 Tabula Rasa births so failed seeds never cascade-retire living species),
-        // retire the slowest non-top stalled species and birth a fresh TABULA RASA clean-room species!
-        let rem = total_ants - next_idx + 1;
-        let tabula_job: Option<AntJob> = {
-            let mut g = state.lock().await;
-            let living: Vec<usize> = g
-                .species
-                .iter()
-                .enumerate()
-                .filter(|(_, s)| !s.retired && s.champion.is_some())
-                .map(|(i, _)| i)
-                .collect();
-            let any_nursery = living.iter().any(|&i| g.species[i].nursery_waves_left > 0);
-            let global_top_sp = living
-                .iter()
-                .copied()
-                .max_by(|&a, &b| {
-                    let sa = g.species[a].champion.as_ref().and_then(|c| c.score).unwrap_or(f64::NEG_INFINITY);
-                    let sb = g.species[b].champion.as_ref().and_then(|c| c.score).unwrap_or(f64::NEG_INFINITY);
-                    sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
-                });
-            let stalled: Vec<usize> = living
-                .iter()
-                .copied()
-                .filter(|&i| g.species[i].waves_without_gain >= 1)
-                .collect();
-            if !any_nursery && !stalled.is_empty() && rem >= 4 && g.tabula_attempts < 2 {
-                g.tabula_attempts += 1;
-                // Retire the weakest stalled species (NEVER retire the global top scorer!)
-                if let Some(&worst_i) = stalled
+        // Step 2 (Replace): Birth a fresh TABULA RASA clean-room species into this wave (never solo!)
+        let rem_for_tabula = total_ants.saturating_sub(next_idx - 1);
+        if wave_jobs.len() < eff_conc && rem_for_tabula >= 4 {
+            let tabula_job: Option<AntJob> = {
+                let mut g = state.lock().await;
+                let living: Vec<usize> = g
+                    .species
                     .iter()
-                    .filter(|&&i| Some(i) != global_top_sp || stalled.len() > 1)
-                    .min_by(|&&a, &&b| {
+                    .enumerate()
+                    .filter(|(_, s)| !s.retired && s.champion.is_some())
+                    .map(|(i, _)| i)
+                    .collect();
+                let any_nursery = living.iter().any(|&i| g.species[i].nursery_waves_left > 0);
+                let global_top_sp = living
+                    .iter()
+                    .copied()
+                    .max_by(|&a, &b| {
                         let sa = g.species[a].champion.as_ref().and_then(|c| c.score).unwrap_or(f64::NEG_INFINITY);
                         let sb = g.species[b].champion.as_ref().and_then(|c| c.score).unwrap_or(f64::NEG_INFINITY);
                         sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
-                    })
-                {
-                    if Some(worst_i) != global_top_sp {
-                        g.species[worst_i].retired = true;
-                        if !quiet {
-                            eprintln!(
-                                "[evolve] REPLACE: retired stalled {} ({}) -> birthing fresh Tabula Rasa species!",
-                                g.species[worst_i].id, g.species[worst_i].name
-                            );
+                    });
+                let stalled: Vec<usize> = living
+                    .iter()
+                    .copied()
+                    .filter(|&i| g.species[i].waves_without_gain >= 1)
+                    .collect();
+                if !any_nursery && !stalled.is_empty() && g.tabula_attempts < 2 {
+                    g.tabula_attempts += 1;
+                    if let Some(&worst_i) = stalled
+                        .iter()
+                        .filter(|&&i| Some(i) != global_top_sp || stalled.len() > 1)
+                        .min_by(|&&a, &&b| {
+                            let sa = g.species[a].champion.as_ref().and_then(|c| c.score).unwrap_or(f64::NEG_INFINITY);
+                            let sb = g.species[b].champion.as_ref().and_then(|c| c.score).unwrap_or(f64::NEG_INFINITY);
+                            sa.partial_cmp(&sb).unwrap_or(std::cmp::Ordering::Equal)
+                        })
+                    {
+                        if Some(worst_i) != global_top_sp {
+                            g.species[worst_i].retired = true;
+                            if !quiet {
+                                eprintln!(
+                                    "[evolve] REPLACE: retired stalled {} ({}) -> birthing fresh Tabula Rasa species!",
+                                    g.species[worst_i].id, g.species[worst_i].name
+                                );
+                            }
                         }
                     }
-                }
-                let excl: Vec<String> = g
-                    .species
-                    .iter()
-                    .map(|s| {
-                        let sc = s
-                            .champion
-                            .as_ref()
-                            .and_then(|c| c.score)
-                            .map(|v| format!("{:.2}", v))
-                            .unwrap_or_else(|| "-".to_string());
-                        let th = if s.thesis.is_empty() { &s.paradigm_brief } else { &s.thesis };
-                        format!("- {} ({}, score={}): {}", s.id, s.name, sc, th.chars().take(160).collect::<String>())
+                    let excl: Vec<String> = g
+                        .species
+                        .iter()
+                        .map(|s| {
+                            let sc = s
+                                .champion
+                                .as_ref()
+                                .and_then(|c| c.score)
+                                .map(|v| format!("{:.2}", v))
+                                .unwrap_or_else(|| "-".to_string());
+                            let th = if s.thesis.is_empty() { &s.paradigm_brief } else { &s.thesis };
+                            format!("- {} ({}, score={}): {}", s.id, s.name, sc, th.chars().take(160).collect::<String>())
+                        })
+                        .collect();
+                    let excl_text = excl.join("\n");
+                    let sp_idx_new = g.species.len();
+                    let sp_id = format!("sp-{:02}", sp_idx_new + 1);
+                    g.species.push(Species {
+                        id: sp_id.clone(),
+                        name: format!("tabula-rasa-{}", sp_idx_new + 1),
+                        paradigm_brief: excl_text.clone(),
+                        thesis: String::new(),
+                        champion: None,
+                        subtasks: Vec::new(),
+                        profile_md: String::new(),
+                        last_profiled_ant_id: None,
+                        last_profiled_score: None,
+                        composed_pairs: HashSet::new(),
+                        nursery_waves_left: 1,
+                        ants_spent: 0,
+                        waves_without_gain: 0,
+                        prev_wave_score: None,
+                        velocity: 0.0,
+                        distilled_ant_id: None,
+                        retired: false,
+                    });
+                    let idx = next_idx;
+                    next_idx += 1;
+                    let is_opt = match niche_mode.as_str() {
+                        "opt" => true,
+                        "app" => false,
+                        _ => g.detected_opt_mode,
+                    };
+                    let leap_l = if is_opt { OPT_LINEAGES[3] } else { APP_LINEAGES[3] };
+                    Some(AntJob {
+                        idx,
+                        species_idx: sp_idx_new,
+                        kind: "tabula-rasa",
+                        lineage_name: leap_l.0,
+                        lineage_guide: leap_l.1,
+                        species_brief: excl_text,
+                        synth_theses: String::new(),
+                        assigned_subtask: None,
+                        compose_pair: None,
+                        parent_a: None,
+                        parent_b: None,
+                        seed_override: None,
+                        merge_note: String::new(),
+                        diffusion_note: String::new(),
+                        biome_directive: String::new(),
+                        active_checks: g.ratchet_checks.clone(),
+                        critique: g.latest_critique.clone(),
+                        profile_md: String::new(),
+                        notebook: String::new(),
                     })
-                    .collect();
-                let excl_text = excl.join("\n");
-                let sp_idx = g.species.len();
-                let sp_id = format!("sp-{:02}", sp_idx + 1);
-                g.species.push(Species {
-                    id: sp_id.clone(),
-                    name: format!("tabula-rasa-{}", sp_idx + 1),
-                    paradigm_brief: excl_text.clone(),
-                    thesis: String::new(),
-                    champion: None,
-                    subtasks: Vec::new(),
-                    profile_md: String::new(),
-                    last_profiled_ant_id: None,
-                    composed_pairs: HashSet::new(),
-                    nursery_waves_left: 1,
-                    ants_spent: 0,
-                    waves_without_gain: 0,
-                    prev_wave_score: None,
-                    velocity: 0.0,
-                    distilled_ant_id: None,
-                    retired: false,
-                });
-                let idx = next_idx;
-                next_idx += 1;
-                let is_opt = match niche_mode.as_str() {
-                    "opt" => true,
-                    "app" => false,
-                    _ => g.detected_opt_mode,
-                };
-                let leap_l = if is_opt { OPT_LINEAGES[3] } else { APP_LINEAGES[3] };
-                Some(AntJob {
-                    idx,
-                    species_idx: sp_idx,
-                    kind: "tabula-rasa",
-                    lineage_name: leap_l.0,
-                    lineage_guide: leap_l.1,
-                    species_brief: excl_text,
-                    synth_theses: String::new(),
-                    assigned_subtask: None,
-                    compose_pair: None,
-                    parent_a: None,
-                    parent_b: None,
-                    seed_override: None,
-                    merge_note: String::new(),
-                    active_checks: g.ratchet_checks.clone(),
-                    critique: g.latest_critique.clone(),
-                    profile_md: String::new(),
-                    notebook: String::new(), // Zero code anchoring!
-                })
-            } else {
-                None
+                } else {
+                    None
+                }
+            };
+            if let Some(job) = tabula_job {
+                tabula_sp_created = Some(job.species_idx);
+                wave_jobs.push(job);
             }
-        };
-        if let Some(job) = tabula_job {
-            let new_sp = job.species_idx;
-            if let Ok(Some(bk)) = spawn_job(job).await {
-                sample_backend = bk;
-            }
-            let mut g = state.lock().await;
-            if g.species.get(new_sp).map(|s| s.champion.is_none()).unwrap_or(false) {
-                g.species[new_sp].retired = true;
-            }
-            continue;
         }
 
         // Step 3: Select Active Species (Protected Nursery FIRST -> else Velocity + Pareto Simplicity)
-        // Compute Pareto frontier across BOTH archive AND all living species champions!
         let active_sp_idx = {
             let g = state.lock().await;
             let mut pool: Vec<ArchiveEntry> = g.archive.values().cloned().collect();
@@ -2685,116 +3004,174 @@ pub async fn run_evolve(
             select_active_species(&g.species, &pareto_ids)
         };
         let Some(sp_idx) = active_sp_idx else {
+            if !wave_jobs.is_empty() {
+                let handles: Vec<_> = wave_jobs.into_iter().map(&spawn_job).collect();
+                for h in handles {
+                    if let Ok(Some(bk)) = h.await {
+                        sample_backend = bk;
+                    }
+                }
+                if let Some(new_sp) = tabula_sp_created {
+                    let mut g = state.lock().await;
+                    if g.species.get(new_sp).map(|s| s.champion.is_none()).unwrap_or(false) {
+                        g.species[new_sp].retired = true;
+                    }
+                }
+                continue;
+            }
             break;
         };
 
-        // Step 4: Synchronous Macro Profiler on THIS Active Species's Champion (isolated notebook & micro_checks)!
-        let rem = total_ants - next_idx + 1;
-        let macro_req = {
+        // Step 4: PARALLEL Macro Profilers (`v0.8`) across ALL living species needing a fresh profile!
+        // Skips redundant re-profiling when champion gained < 15% and subtasks remain active.
+        let rem_for_prof = total_ants.saturating_sub(next_idx - 1);
+        let macro_reqs: Vec<(usize, String, String, Option<f64>, PathBuf, Vec<ExperimentEntry>, bool, usize)> = if macro_every > 0 && rem_for_prof >= 2 {
             let g = state.lock().await;
-            let sp = &g.species[sp_idx];
-            let has_active_unspent = sp
-                .subtasks
-                .iter()
-                .any(|st| st.active && st.ants_spent < st.allocated_ants);
-            let champ_changed = sp
-                .champion
-                .as_ref()
-                .map(|t| Some(t.ant_id.clone()) != sp.last_profiled_ant_id)
-                .unwrap_or(false);
-            if macro_every > 0
-                && rem >= 3
-                && (sp.last_profiled_ant_id.is_none() || champ_changed || !has_active_unspent)
-            {
-                sp.champion.as_ref().map(|t| {
-                    let is_opt = match niche_mode.as_str() {
-                        "opt" => true,
-                        "app" => false,
-                        _ => g.detected_opt_mode,
-                    };
+            let is_opt = match niche_mode.as_str() {
+                "opt" => true,
+                "app" => false,
+                _ => g.detected_opt_mode,
+            };
+            let living_cnt = g.species.iter().filter(|s| !s.retired && s.champion.is_some()).count();
+            let mut targets: Vec<usize> = Vec::new();
+            // Profile ALL unprofiled nursery species in parallel in ONE shot!
+            for (i, s) in g.species.iter().enumerate() {
+                if !s.retired && s.champion.is_some() && s.nursery_waves_left > 0 && s.last_profiled_ant_id.is_none() {
+                    targets.push(i);
+                }
+            }
+            if !targets.contains(&sp_idx) {
+                targets.push(sp_idx);
+            }
+            let mut reqs = Vec::new();
+            for ti in targets {
+                let sp = &g.species[ti];
+                let Some(ref champ) = sp.champion else {
+                    continue;
+                };
+                let has_active_unspent = sp
+                    .subtasks
+                    .iter()
+                    .any(|st| st.active && st.ants_spent < st.allocated_ants);
+                let big_score_jump = match (sp.last_profiled_score, champ.score) {
+                    (Some(prev), Some(cur)) if prev > 0.0 => cur >= prev * 1.15,
+                    (None, Some(_)) => true,
+                    _ => Some(champ.ant_id.clone()) != sp.last_profiled_ant_id,
+                };
+                let needs_prof = sp.last_profiled_ant_id.is_none()
+                    || (!has_active_unspent && Some(champ.ant_id.clone()) != sp.last_profiled_ant_id)
+                    || (big_score_jump && Some(champ.ant_id.clone()) != sp.last_profiled_ant_id);
+                if needs_prof {
                     let sp_exps: Vec<ExperimentEntry> = g
                         .experiments
                         .iter()
                         .filter(|e| e.species_id == sp.id)
                         .cloned()
                         .collect();
-                    let living_cnt = g.species.iter().filter(|s| !s.retired && s.champion.is_some()).count();
-                    let wave_cap = if sp.nursery_waves_left > 0 && living_cnt >= 2 { 2 } else { 3 };
-                    (sp.id.clone(), t.ant_id.clone(), PathBuf::from(&t.artifacts_dir), sp_exps, is_opt, wave_cap)
-                })
-            } else {
-                None
+                    let wave_cap = if sp.nursery_waves_left > 0 && living_cnt >= 2 { 2 } else { eff_conc.min(4) };
+                    reqs.push((
+                        ti,
+                        sp.id.clone(),
+                        champ.ant_id.clone(),
+                        champ.score,
+                        PathBuf::from(&champ.artifacts_dir),
+                        sp_exps,
+                        is_opt,
+                        wave_cap,
+                    ));
+                }
             }
+            reqs
+        } else {
+            Vec::new()
         };
-        if let Some((sp_id, top_id, top_dir, exp_snap, is_opt, wave_cap)) = macro_req {
-            let pnum = {
-                let mut g = state.lock().await;
-                g.macro_pass_num += 1;
-                g.macro_pass_num
-            };
-            let wave_budget = rem.min(eff_conc.min(wave_cap)).max(2);
-            let sp_mc_dir = micro_checks_dir.join(&sp_id);
-            let (new_tasks, prof_md, mtoks, mctoks) = run_macro_profiler(
-                pnum,
-                &raiser_llm,
-                &inputs_dir,
-                &top_dir,
-                &batch_dir.join(format!("macro-profiler-{:02}-{}", pnum, sp_id)),
-                &sp_mc_dir,
-                &config,
-                &teaching,
-                &exp_snap,
-                wave_budget,
-                is_opt,
-                &anchor,
-                quiet,
-            )
-            .await;
-            let mut g = state.lock().await;
-            g.total_tokens += mtoks;
-            g.total_completion_tokens += mctoks;
-            let mut st_snap: Vec<SubTask> = Vec::new();
-            if let Some(sp) = g.species.get_mut(sp_idx) {
-                sp.last_profiled_ant_id = Some(top_id);
-                if !prof_md.is_empty() {
-                    sp.profile_md = prof_md.clone();
-                }
-                if !new_tasks.is_empty() {
-                    if !quiet {
-                        let slugs: Vec<String> = new_tasks
-                            .iter()
-                            .map(|t| {
-                                let sh = t
-                                    .time_share_pct
-                                    .map(|p| format!(":{:.0}%", p))
-                                    .unwrap_or_default();
-                                format!("{}{}({})", t.slug, sh, t.allocated_ants)
-                            })
-                            .collect();
-                        eprintln!(
-                            "[macro-profiler-{} {}] decomposed wave ({} ants) -> {}",
-                            pnum,
-                            sp_id,
-                            wave_budget,
-                            slugs.join(", ")
-                        );
+
+        if !macro_reqs.is_empty() {
+            let mut prof_handles = Vec::with_capacity(macro_reqs.len());
+            for (ti, sp_id, top_id, top_sc, top_dir, exp_snap, is_opt, wave_cap) in macro_reqs {
+                let pnum = {
+                    let mut g = state.lock().await;
+                    g.macro_pass_num += 1;
+                    g.macro_pass_num
+                };
+                let wave_budget = rem_for_prof.min(eff_conc.min(wave_cap)).max(2);
+                let sp_mc_dir = micro_checks_dir.join(&sp_id);
+                let r_llm = raiser_llm.clone();
+                let inp_c = inputs_dir.clone();
+                let bdir_c = batch_dir.clone();
+                let cfg_c = config.clone();
+                let teach_c = teaching.clone();
+                let anch_c = anchor.clone();
+                prof_handles.push(tokio::spawn(async move {
+                    let res = run_macro_profiler(
+                        pnum,
+                        &r_llm,
+                        &inp_c,
+                        &top_dir,
+                        &bdir_c.join(format!("macro-profiler-{:02}-{}", pnum, sp_id)),
+                        &sp_mc_dir,
+                        &cfg_c,
+                        &teach_c,
+                        &exp_snap,
+                        wave_budget,
+                        is_opt,
+                        &anch_c,
+                        quiet,
+                    )
+                    .await;
+                    (ti, pnum, sp_id, top_id, top_sc, wave_budget, res)
+                }));
+            }
+            for h in prof_handles {
+                if let Ok((ti, pnum, sp_id, top_id, top_sc, wave_budget, (new_tasks, prof_md, mtoks, mctoks))) = h.await {
+                    let mut g = state.lock().await;
+                    g.total_tokens += mtoks;
+                    g.total_completion_tokens += mctoks;
+                    let mut st_snap: Vec<SubTask> = Vec::new();
+                    if let Some(sp) = g.species.get_mut(ti) {
+                        sp.last_profiled_ant_id = Some(top_id);
+                        sp.last_profiled_score = top_sc;
+                        if !prof_md.is_empty() {
+                            sp.profile_md = prof_md.clone();
+                        }
+                        if !new_tasks.is_empty() {
+                            if !quiet {
+                                let slugs: Vec<String> = new_tasks
+                                    .iter()
+                                    .map(|t| {
+                                        let sh = t
+                                            .time_share_pct
+                                            .map(|p| format!(":{:.0}%", p))
+                                            .unwrap_or_default();
+                                        format!("{}{}({})", t.slug, sh, t.allocated_ants)
+                                    })
+                                    .collect();
+                                eprintln!(
+                                    "[macro-profiler-{} {}] decomposed wave ({} ants) -> {}",
+                                    pnum,
+                                    sp_id,
+                                    wave_budget,
+                                    slugs.join(", ")
+                                );
+                            }
+                            sp.subtasks = new_tasks;
+                            let _ = fs::write(
+                                batch_dir.join("subtasks.json"),
+                                serde_json::to_string_pretty(&sp.subtasks).unwrap_or_default(),
+                            );
+                        }
+                        st_snap = sp.subtasks.clone();
                     }
-                    sp.subtasks = new_tasks;
-                    let _ = fs::write(
-                        batch_dir.join("subtasks.json"),
-                        serde_json::to_string_pretty(&sp.subtasks).unwrap_or_default(),
-                    );
+                    if !prof_md.is_empty() {
+                        g.latest_profile = prof_md;
+                        let _ = fs::write(batch_dir.join("profile.md"), &g.latest_profile);
+                    }
+                    write_experiments_md(&experiments_path, &g.experiments, &st_snap, &g.latest_profile);
                 }
-                st_snap = sp.subtasks.clone();
             }
-            if !prof_md.is_empty() {
-                g.latest_profile = prof_md;
-                let _ = fs::write(batch_dir.join("profile.md"), &g.latest_profile);
-            }
-            write_experiments_md(&experiments_path, &g.experiments, &st_snap, &g.latest_profile);
         }
 
-        // Step 5 (Deepen): Parallel Wave on Active Species (`sp_idx`)
+        // Step 5 (Deepen + Diffusion + Biomes): Fill remaining wave slots on Active Species (`sp_idx`)
         let pre_wave_score = state
             .lock()
             .await
@@ -2802,9 +3179,10 @@ pub async fn run_evolve(
             .get(sp_idx)
             .and_then(|s| s.champion.as_ref())
             .and_then(|c| c.score);
-        let rem = total_ants - next_idx + 1;
-        let mut jobs = Vec::new();
-        {
+        let rem = total_ants.saturating_sub(next_idx - 1);
+        let slots_left = eff_conc.saturating_sub(wave_jobs.len()).min(rem);
+        let mut diffusion_prep: Vec<(usize, PathBuf, f64, u64)> = Vec::new();
+        if slots_left > 0 {
             let mut g = state.lock().await;
             let is_opt = match niche_mode.as_str() {
                 "opt" => true,
@@ -2816,7 +3194,6 @@ pub async fn run_evolve(
             let crit = g.latest_critique.clone();
             let sp_id_str = g.species[sp_idx].id.clone();
             let living_cnt = g.species.iter().filter(|s| !s.retired && s.champion.is_some()).count();
-            // Per-species isolated notebook + shared implementation-free scientist_notes (zero cross-species code leak!)
             let sci_hdr = if g.scientist_notes.is_empty() {
                 String::new()
             } else {
@@ -2828,7 +3205,6 @@ pub async fn run_evolve(
                 render_lab_notebook_for_species(&g.experiments, Some(&sp_id_str), 2400)
             );
 
-            // Snapshot sibling mature species for Cross-Species Thesis Synthesis
             let sibling_opt: Option<(ArchiveEntry, String)> = g
                 .species
                 .iter()
@@ -2853,6 +3229,7 @@ pub async fn run_evolve(
             let sp_champ = sp.champion.clone().unwrap();
             let sp_prof = sp.profile_md.clone();
             let sp_brief = sp.paradigm_brief.clone();
+            let sp_stalled = sp.waves_without_gain >= 1;
             let sp_thesis = format!(
                 "{} ({}): {}",
                 sp.id,
@@ -2864,11 +3241,10 @@ pub async fn run_evolve(
                 .iter()
                 .filter(|st| st.active && st.ants_spent < st.allocated_ants)
                 .count();
-            // Cap per-species wave size so EVERY living species completes its Protected Nursery with budget left for post-nursery distill/synthesize/Replace!
             let max_wave = if sp.nursery_waves_left > 0 && living_cnt >= 2 {
-                eff_conc.min(2)
+                slots_left.min(2)
             } else {
-                eff_conc.min(3)
+                slots_left
             };
             let wave_n = if active_sts >= 2 && rem >= 3 && rem <= max_wave {
                 rem - 1
@@ -2876,7 +3252,6 @@ pub async fn run_evolve(
                 rem.min(max_wave)
             };
 
-            // Post-nursery special operators (explicitly reserved so pick_subtask cannot starve them!):
             let mut want_distill = sp.nursery_waves_left == 0
                 && sp_champ.artifact_bytes >= 3_500
                 && sp.distilled_ant_id.as_deref() != Some(sp_champ.ant_id.as_str())
@@ -2885,16 +3260,18 @@ pub async fn run_evolve(
                 && !want_distill
                 && sibling_opt.is_some()
                 && wave_n >= 2;
+            let mut want_diffuse = enable_diffusion
+                && sp_champ.artifact_bytes >= 800
+                && (sp_stalled || (sp.nursery_waves_left == 0 && wave_n >= 3));
 
             for slot in 0..wave_n {
                 let idx = next_idx;
                 next_idx += 1;
                 let (lname, lguide) = lineages[(idx - 1) % lineages.len()];
-                // Reserve final slot of a post-nursery wave for `distill` or cross-species `synthesize`!
                 if want_distill && slot + 1 == wave_n {
                     want_distill = false;
                     sp.distilled_ant_id = Some(sp_champ.ant_id.clone());
-                    jobs.push(AntJob {
+                    wave_jobs.push(AntJob {
                         idx,
                         species_idx: sp_idx,
                         kind: "distill",
@@ -2908,6 +3285,8 @@ pub async fn run_evolve(
                         parent_b: None,
                         seed_override: None,
                         merge_note: String::new(),
+                        diffusion_note: String::new(),
+                        biome_directive: String::new(),
                         active_checks: checks.clone(),
                         critique: crit.clone(),
                         profile_md: sp_prof.clone(),
@@ -2917,7 +3296,7 @@ pub async fn run_evolve(
                     want_synth = false;
                     let (sib_champ, sib_thesis) = sibling_opt.clone().unwrap();
                     let both_theses = format!("- Species A: {}\n- Species B: {}", sp_thesis, sib_thesis);
-                    jobs.push(AntJob {
+                    wave_jobs.push(AntJob {
                         idx,
                         species_idx: sp_idx,
                         kind: "synthesize",
@@ -2931,13 +3310,51 @@ pub async fn run_evolve(
                         parent_b: Some(sib_champ),
                         seed_override: None,
                         merge_note: String::new(),
+                        diffusion_note: String::new(),
+                        biome_directive: String::new(),
+                        active_checks: checks.clone(),
+                        critique: crit.clone(),
+                        profile_md: sp_prof.clone(),
+                        notebook: nb.clone(),
+                    });
+                } else if want_diffuse && (slot + 2 == wave_n || (slot + 1 == wave_n && !want_distill && !want_synth)) {
+                    want_diffuse = false;
+                    let noise_t = if sp_stalled { 0.55 } else { 0.30 };
+                    let biome = if enable_biomes {
+                        choose_biome_directive(idx, sp_champ.artifact_bytes, is_opt, sp_stalled)
+                    } else {
+                        String::new()
+                    };
+                    let job_pos = wave_jobs.len();
+                    diffusion_prep.push((job_pos, PathBuf::from(&sp_champ.artifacts_dir), noise_t, idx as u64 * 1337 + 7));
+                    wave_jobs.push(AntJob {
+                        idx,
+                        species_idx: sp_idx,
+                        kind: "diffuse",
+                        lineage_name: lname,
+                        lineage_guide: lguide,
+                        species_brief: sp_brief.clone(),
+                        synth_theses: String::new(),
+                        assigned_subtask: None,
+                        compose_pair: None,
+                        parent_a: Some(sp_champ.clone()),
+                        parent_b: None,
+                        seed_override: None,
+                        merge_note: String::new(),
+                        diffusion_note: String::new(),
+                        biome_directive: biome,
                         active_checks: checks.clone(),
                         critique: crit.clone(),
                         profile_md: sp_prof.clone(),
                         notebook: nb.clone(),
                     });
                 } else if let Some(st) = pick_subtask(&mut sp.subtasks) {
-                    jobs.push(AntJob {
+                    let biome = if enable_biomes && slot % 2 == 1 {
+                        choose_biome_directive(idx, sp_champ.artifact_bytes, is_opt, sp_stalled)
+                    } else {
+                        String::new()
+                    };
+                    wave_jobs.push(AntJob {
                         idx,
                         species_idx: sp_idx,
                         kind: "subtask",
@@ -2951,6 +3368,8 @@ pub async fn run_evolve(
                         parent_b: None,
                         seed_override: None,
                         merge_note: String::new(),
+                        diffusion_note: String::new(),
+                        biome_directive: biome,
                         active_checks: checks.clone(),
                         critique: crit.clone(),
                         profile_md: sp_prof.clone(),
@@ -2958,7 +3377,7 @@ pub async fn run_evolve(
                     });
                 } else if let Some((sib_champ, sib_thesis)) = sibling_opt.clone() {
                     let both_theses = format!("- Species A: {}\n- Species B: {}", sp_thesis, sib_thesis);
-                    jobs.push(AntJob {
+                    wave_jobs.push(AntJob {
                         idx,
                         species_idx: sp_idx,
                         kind: "synthesize",
@@ -2972,6 +3391,8 @@ pub async fn run_evolve(
                         parent_b: Some(sib_champ),
                         seed_override: None,
                         merge_note: String::new(),
+                        diffusion_note: String::new(),
+                        biome_directive: String::new(),
                         active_checks: checks.clone(),
                         critique: crit.clone(),
                         profile_md: sp_prof.clone(),
@@ -2979,7 +3400,12 @@ pub async fn run_evolve(
                     });
                 } else {
                     let leap_l = if is_opt { OPT_LINEAGES[3] } else { APP_LINEAGES[3] };
-                    jobs.push(AntJob {
+                    let biome = if enable_biomes {
+                        choose_biome_directive(idx, sp_champ.artifact_bytes, is_opt, true)
+                    } else {
+                        String::new()
+                    };
+                    wave_jobs.push(AntJob {
                         idx,
                         species_idx: sp_idx,
                         kind: "macro-leap",
@@ -2993,6 +3419,8 @@ pub async fn run_evolve(
                         parent_b: None,
                         seed_override: None,
                         merge_note: String::new(),
+                        diffusion_note: String::new(),
+                        biome_directive: biome,
                         active_checks: checks.clone(),
                         critique: crit.clone(),
                         profile_md: sp_prof.clone(),
@@ -3001,10 +3429,43 @@ pub async fn run_evolve(
                 }
             }
         }
-        let handles: Vec<_> = jobs.into_iter().map(&spawn_job).collect();
+
+        // Apply Forward Structural Diffusion AFTER dropping state lock!
+        for (job_pos, src_dir, noise_t, seed) in diffusion_prep {
+            let job = &mut wave_jobs[job_pos];
+            let diff_dir = batch_dir.join(format!("moth-{:04}", job.idx)).join("diffused");
+            if let Ok(rep) = apply_structural_diffusion(&src_dir, &diff_dir, noise_t, seed) {
+                if !rep.masked_blocks.is_empty() {
+                    if !quiet {
+                        eprintln!(
+                            "[evolve] DIFFUSE ant-{:04} (t={:.2}): masked {}/{} blocks ({}B erased)",
+                            job.idx,
+                            rep.noise_t,
+                            rep.masked_blocks.len(),
+                            rep.total_blocks,
+                            rep.bytes_removed
+                        );
+                    }
+                    job.seed_override = Some(diff_dir);
+                    job.diffusion_note = rep.format_brief();
+                } else {
+                    job.kind = "macro-leap";
+                }
+            } else {
+                job.kind = "macro-leap";
+            }
+        }
+
+        let handles: Vec<_> = wave_jobs.into_iter().map(&spawn_job).collect();
         for h in handles {
             if let Ok(Some(bk)) = h.await {
                 sample_backend = bk;
+            }
+        }
+        if let Some(new_sp) = tabula_sp_created {
+            let mut g = state.lock().await;
+            if g.species.get(new_sp).map(|s| s.champion.is_none()).unwrap_or(false) {
+                g.species[new_sp].retired = true;
             }
         }
 
@@ -3111,6 +3572,48 @@ pub async fn run_evolve(
     let mut final_judge = None;
     let mut best_entry = archive_vec.first().cloned();
     let has_objective_score = best_entry.as_ref().and_then(|e| e.score).is_some();
+
+    // Final-Champion Spec-Integrity Audit (`v0.8.1`): verify top scored champion(s) once before final promotion
+    // so even Wave-1 verifier cheats (e.g. returning np.zeros on a shape-only verifier) are rejected cleanly!
+    if has_objective_score && !archive_vec.is_empty() {
+        let cands_to_audit: Vec<ArchiveEntry> = archive_vec.iter().take(4).cloned().collect();
+        drop(st);
+        let mut audited_best: Option<ArchiveEntry> = None;
+        let mut extra_toks = 0u64;
+        let mut extra_ctoks = 0u64;
+        for cand in cands_to_audit {
+            let sc = cand.score.unwrap_or(0.0);
+            let (ok, reason, at, act) = run_spec_integrity_audit(
+                &raiser_llm,
+                &inputs_dir,
+                Path::new(&cand.artifacts_dir),
+                1.0,
+                sc,
+                quiet,
+            )
+            .await;
+            extra_toks += at;
+            extra_ctoks += act;
+            if ok {
+                audited_best = Some(cand);
+                break;
+            } else if !quiet {
+                eprintln!(
+                    "[spec-audit] FINAL CHAMPION REJECTED ({} score={:.2}): {}",
+                    cand.ant_id, sc, reason
+                );
+            }
+        }
+        st = state.lock().await;
+        st.total_tokens += extra_toks;
+        st.total_completion_tokens += extra_ctoks;
+        best_entry = audited_best;
+        if promote_incremental {
+            if let Some(ref b) = best_entry {
+                let _ = promote_tree_atomic(Path::new(&b.artifacts_dir), &proj_art_root_base);
+            }
+        }
+    }
     if archive_vec.len() >= 2 && !has_objective_score {
         let top_k: Vec<RunSummary> = archive_vec
             .iter()

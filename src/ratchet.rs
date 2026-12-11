@@ -6,7 +6,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
-use std::process::Stdio;
 use std::sync::Arc;
 use std::time::Instant;
 
@@ -22,7 +21,7 @@ use crate::runner::{
     collect_artifact_snapshot, discover_checks, read_bounded_file, run_single, RunConfig,
     RunSummary,
 };
-use crate::sandbox::{copy_tree_cow, Sandbox, NONINTERACTIVE_ENV};
+use crate::sandbox::{copy_tree_cow, Sandbox};
 use crate::teach::{load_teaching_bundle, TeachingBundle};
 
 const AMBITION_TIERS: &[(&str, &str)] = &[
@@ -166,57 +165,6 @@ fn syntax_check_script(script: &Path) -> (bool, String) {
             (o.status.success(), txt.trim().to_string())
         }
         Err(e) => (false, e.to_string()),
-    }
-}
-
-async fn run_script_against_dir(
-    script: &Path,
-    artifacts_dir: &Path,
-    inputs_dir: &Path,
-    exec_slots: &Arc<Semaphore>,
-) -> (i32, String) {
-    let _permit = exec_slots.acquire().await.expect("exec_slots");
-    let is_py = script.extension().and_then(|s| s.to_str()) == Some("py");
-    let mut cmd = if is_py {
-        let mut c = tokio::process::Command::new("python3");
-        c.arg(script);
-        c
-    } else {
-        let mut c = tokio::process::Command::new("/bin/bash");
-        c.arg(script);
-        c
-    };
-    cmd.env_clear();
-    for (k, v) in std::env::vars() {
-        let u = k.to_ascii_uppercase();
-        if !(u.contains("API_KEY") || u.contains("TOKEN") || u.contains("SECRET") || u.contains("PASSWORD")) {
-            cmd.env(k, v);
-        }
-    }
-    for (k, v) in NONINTERACTIVE_ENV {
-        cmd.env(k, v);
-    }
-    let art_abs = fs::canonicalize(artifacts_dir).unwrap_or_else(|_| artifacts_dir.to_path_buf());
-    let inp_abs = fs::canonicalize(inputs_dir).unwrap_or_else(|_| inputs_dir.to_path_buf());
-    cmd.env("KILN_ARTIFACTS", &art_abs)
-        .env("KILN_WORK", &art_abs)
-        .env("KILN_INPUTS", &inp_abs)
-        .current_dir(&art_abs)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-
-    match tokio::time::timeout(std::time::Duration::from_secs(45), cmd.output()).await {
-        Ok(Ok(o)) => {
-            let txt = format!(
-                "{}{}",
-                String::from_utf8_lossy(&o.stdout),
-                String::from_utf8_lossy(&o.stderr)
-            );
-            (o.status.code().unwrap_or(1), txt.trim().to_string())
-        }
-        Ok(Err(e)) => (127, e.to_string()),
-        Err(_) => (124, "[timed out after 45s]".to_string()),
     }
 }
 
@@ -509,9 +457,38 @@ pub(crate) async fn run_bar_raiser(
                     .push(format!("{} (syntax error: {})", cname, &syn_err[..syn_err.len().min(80)]));
                 continue;
             }
-            let (rc, fail_out) =
-                run_script_against_dir(&cand, champion_dir, inputs_dir, &config.sandbox.exec_slots)
-                    .await;
+            // Validate the Bar-Raiser candidate check INSIDE the selected sandbox against a
+            // disposable CoW copy of `champion_dir` (never execute LLM-generated scripts on host!).
+            let val_root = raiser_work_root.join(format!("validate_{}", cname.replace('/', "_")));
+            let val_work = val_root.join("work");
+            let val_arts = val_root.join("artifacts");
+            let _ = fs::remove_dir_all(&val_root);
+            let _ = fs::create_dir_all(&val_work);
+            let (rc, fail_out) = if copy_tree_cow(champion_dir, &val_arts).is_ok() {
+                if let Ok(mut vsb) = Sandbox::new(
+                    config.sandbox.clone(),
+                    inputs_dir,
+                    &val_work,
+                    &val_arts,
+                    teaching.skills.clone(),
+                    Vec::new(),
+                    None,
+                    None,
+                ) {
+                    if vsb.start().await.is_ok() {
+                        let (r, o, _) = vsb.run_check_script(&cand, 45).await;
+                        vsb.close().await;
+                        (r, o)
+                    } else {
+                        (127, "[failed to start validation sandbox]".to_string())
+                    }
+                } else {
+                    (127, "[failed to create validation sandbox]".to_string())
+                }
+            } else {
+                (127, "[failed to stage disposable champion copy]".to_string())
+            };
+            let _ = fs::remove_dir_all(&val_root);
             if rc == 0 {
                 res.rejected_checks
                     .push(format!("{} (already passed on champion)", cname));
@@ -522,10 +499,10 @@ pub(crate) async fn run_bar_raiser(
                     .push(format!("{} (timed out on champion)", cname));
                 continue;
             }
-            // Reject checks whose own harness crashed (e.g. broken internal assert / NameError / SyntaxError)
+            // Reject checks whose own script crashed with a broken import/syntax/name error
+            // (keep AssertionError so legitimate failing Python unit tests are accepted!).
             let is_harness_bug = fail_out.contains("Traceback (most recent call last):")
-                && (fail_out.contains("AssertionError:")
-                    || fail_out.contains("NameError:")
+                && (fail_out.contains("NameError:")
                     || fail_out.contains("SyntaxError:")
                     || fail_out.contains("ModuleNotFoundError:")
                     || fail_out.contains("IndentationError:"));

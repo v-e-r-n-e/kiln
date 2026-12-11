@@ -823,3 +823,313 @@ pub fn three_way_merge(
 
     Ok(report)
 }
+
+#[derive(Debug, Clone, Default)]
+pub struct DiffusionReport {
+    pub noise_t: f64,
+    pub masked_blocks: Vec<String>,
+    pub total_blocks: usize,
+    pub bytes_removed: usize,
+}
+
+impl DiffusionReport {
+    pub fn format_brief(&self) -> String {
+        if self.masked_blocks.is_empty() {
+            return String::new();
+        }
+        format!(
+            "Forward Structural Diffusion (t={:.2}) intentionally erased {}/{} implementation blocks (~{} bytes removed) while keeping interfaces/imports intact:\n- {}\nReconstruct/denoise the masked regions from first principles into a cleaner, faster architecture!",
+            self.noise_t,
+            self.masked_blocks.len(),
+            self.total_blocks,
+            self.bytes_removed,
+            self.masked_blocks.join("\n- ")
+        )
+    }
+}
+
+fn is_diffusable_source(rel: &str) -> bool {
+    matches!(
+        Path::new(rel).extension().and_then(|e| e.to_str()).unwrap_or(""),
+        "py" | "rs" | "js" | "mjs" | "ts" | "tsx" | "c" | "cc" | "cpp"
+    )
+}
+
+/// Extract replaceable function/method body line ranges `(name, body_start_idx, body_end_excl, indent)`
+/// using lightweight syntax heuristics (indentation for Python, balanced braces for Rust/JS/TS/C).
+fn find_diffusable_blocks(ext: &str, lines: &[&str]) -> Vec<(String, usize, usize, String)> {
+    let mut blocks = Vec::new();
+    if ext == "py" {
+        let mut i = 0;
+        while i < lines.len() {
+            let trimmed = lines[i].trim_start();
+            if trimmed.starts_with("def ") || trimmed.starts_with("async def ") {
+                let def_indent = lines[i].len() - trimmed.len();
+                let name = trimmed
+                    .trim_start_matches("async ")
+                    .trim_start_matches("def ")
+                    .split('(')
+                    .next()
+                    .unwrap_or("fn")
+                    .trim()
+                    .to_string();
+                // Find header end (`:`)
+                let mut hdr_end = i;
+                while hdr_end < lines.len() && !lines[hdr_end].trim_end().ends_with(':') {
+                    hdr_end += 1;
+                }
+                let body_start = hdr_end + 1;
+                let mut j = body_start;
+                let mut body_indent: Option<usize> = None;
+                while j < lines.len() {
+                    let l = lines[j];
+                    let lt = l.trim();
+                    if lt.is_empty() || lt.starts_with('#') {
+                        j += 1;
+                        continue;
+                    }
+                    let ind = l.len() - l.trim_start().len();
+                    if ind <= def_indent {
+                        break;
+                    }
+                    if body_indent.is_none() {
+                        body_indent = Some(ind);
+                    }
+                    j += 1;
+                }
+                // Trim trailing blank lines from block
+                let mut end = j;
+                while end > body_start && lines[end - 1].trim().is_empty() {
+                    end -= 1;
+                }
+                if end > body_start + 3 {
+                    let indent_str = " ".repeat(body_indent.unwrap_or(def_indent + 4));
+                    blocks.push((name, body_start, end, indent_str));
+                }
+                i = end.max(i + 1);
+            } else {
+                i += 1;
+            }
+        }
+    } else {
+        // Brace-based languages (Rust, JS/TS, C/C++)
+        let mut i = 0;
+        while i < lines.len() {
+            let t = lines[i].trim();
+            let looks_like_fn = match ext {
+                "rs" => (t.contains("fn ") && t.contains('(')) && !t.starts_with("//"),
+                "js" | "mjs" | "ts" | "tsx" => {
+                    (t.contains("function ") || (t.contains('(') && t.ends_with('{')))
+                        && !t.starts_with("//")
+                        && !t.starts_with("if")
+                        && !t.starts_with("for")
+                        && !t.starts_with("while")
+                        && !t.starts_with("switch")
+                        && !t.starts_with("catch")
+                        && !t.starts_with("else")
+                }
+                _ => {
+                    t.contains('(')
+                        && !t.starts_with("//")
+                        && !t.starts_with("/*")
+                        && !t.starts_with('#')
+                        && !t.starts_with("if")
+                        && !t.starts_with("for")
+                        && !t.starts_with("while")
+                        && !t.starts_with("switch")
+                }
+            };
+            if looks_like_fn {
+                // Locate opening `{` within next 3 lines
+                let mut open_line = None;
+                for k in i..(i + 4).min(lines.len()) {
+                    if lines[k].contains('{') && !lines[k].trim_end().ends_with(';') {
+                        open_line = Some(k);
+                        break;
+                    }
+                    if lines[k].trim_end().ends_with(';') {
+                        break;
+                    }
+                }
+                if let Some(ol) = open_line {
+                    let mut depth = 0i32;
+                    let mut close_line = None;
+                    for (k, line) in lines.iter().enumerate().skip(ol) {
+                        for ch in line.chars() {
+                            if ch == '{' {
+                                depth += 1;
+                            } else if ch == '}' {
+                                depth -= 1;
+                            }
+                        }
+                        if depth == 0 {
+                            close_line = Some(k);
+                            break;
+                        }
+                    }
+                    if let Some(cl) = close_line {
+                        let body_start = ol + 1;
+                        if cl > body_start + 3 {
+                            let name = t
+                                .split('(')
+                                .next()
+                                .unwrap_or("fn")
+                                .split_whitespace()
+                                .last()
+                                .unwrap_or("fn")
+                                .trim_start_matches('*')
+                                .to_string();
+                            let base_ind = lines[i].len() - lines[i].trim_start().len();
+                            blocks.push((name, body_start, cl, " ".repeat(base_ind + 4)));
+                            i = cl + 1;
+                            continue;
+                        }
+                    }
+                }
+            }
+            i += 1;
+        }
+    }
+    blocks
+}
+
+/// Forward Structural Diffusion on a codebase (`v0.8`):
+/// Copies `src_dir` -> `dst_dir`, purges stale binaries, and deterministically ablates `noise_t`
+/// fraction (`0.15..=0.80`) of non-trivial function/method bodies while preserving signatures,
+/// imports, and file layout so the denoising ant breaks free of code-anchoring!
+pub fn apply_structural_diffusion(
+    src_dir: &Path,
+    dst_dir: &Path,
+    noise_t: f64,
+    seed: u64,
+) -> anyhow::Result<DiffusionReport> {
+    let t = noise_t.clamp(0.15, 0.80);
+    copy_tree_cow(src_dir, dst_dir)?;
+
+    // Purge stale compiled binaries so the denoised build is always fresh
+    for rel in collect_rel_files(dst_dir) {
+        if rel.ends_with(".so") || rel.ends_with(".o") || rel.ends_with(".dylib") || rel.ends_with(".pyc") {
+            let _ = fs::remove_file(dst_dir.join(&rel));
+        }
+    }
+
+    struct Cand {
+        rel: String,
+        ext: String,
+        name: String,
+        start: usize,
+        end: usize,
+        indent: String,
+        key: u64,
+    }
+
+    let mut cands: Vec<Cand> = Vec::new();
+    for rel in collect_rel_files(dst_dir) {
+        if !is_diffusable_source(&rel) {
+            continue;
+        }
+        let ext = Path::new(&rel)
+            .extension()
+            .and_then(|e| e.to_str())
+            .unwrap_or("")
+            .to_string();
+        let Ok(raw) = fs::read_to_string(dst_dir.join(&rel)) else {
+            continue;
+        };
+        let lines: Vec<&str> = raw.lines().collect();
+        for (name, start, end, indent) in find_diffusable_blocks(&ext, &lines) {
+            // Deterministic splitmix64 hash of (seed, rel, name, start)
+            let mut h = seed ^ ((start as u64).wrapping_mul(0x9E37_79B9_7F4A_7C15));
+            for b in rel.bytes().chain(name.bytes()) {
+                h = (h ^ (b as u64)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+                h ^= h >> 30;
+            }
+            cands.push(Cand {
+                rel: rel.clone(),
+                ext: ext.clone(),
+                name,
+                start,
+                end,
+                indent,
+                key: h,
+            });
+        }
+    }
+
+    let total_blocks = cands.len();
+    if total_blocks == 0 {
+        return Ok(DiffusionReport {
+            noise_t: t,
+            masked_blocks: Vec::new(),
+            total_blocks: 0,
+            bytes_removed: 0,
+        });
+    }
+
+    cands.sort_by_key(|c| c.key);
+    let target_k = ((total_blocks as f64 * t).ceil() as usize).clamp(1, total_blocks);
+    let chosen = &cands[..target_k];
+
+    // Group chosen blocks by file and replace from bottom to top so line indices stay valid
+    let mut by_file: std::collections::BTreeMap<String, Vec<&Cand>> = std::collections::BTreeMap::new();
+    for c in chosen {
+        by_file.entry(c.rel.clone()).or_default().push(c);
+    }
+
+    let mut report = DiffusionReport {
+        noise_t: t,
+        masked_blocks: Vec::new(),
+        total_blocks,
+        bytes_removed: 0,
+    };
+
+    for (rel, mut blocks) in by_file {
+        let p = dst_dir.join(&rel);
+        let Ok(raw) = fs::read_to_string(&p) else {
+            continue;
+        };
+        let mut lines: Vec<String> = raw.lines().map(|l| l.to_string()).collect();
+        blocks.sort_by(|a, b| b.start.cmp(&a.start));
+        for b in blocks {
+            if b.end > lines.len() || b.start >= b.end {
+                continue;
+            }
+            let removed_bytes: usize = lines[b.start..b.end].iter().map(|l| l.len() + 1).sum();
+            let stub = match b.ext.as_str() {
+                "py" => vec![
+                    format!(
+                        "{}# [DIFFUSION MASK t={:.2}: reconstruct `{}` cleaner, simpler, faster from first principles]",
+                        b.indent, t, b.name
+                    ),
+                    format!("{}raise NotImplementedError('denoise {}')", b.indent, b.name),
+                ],
+                "rs" => vec![
+                    format!(
+                        "{}// [DIFFUSION MASK t={:.2}: reconstruct `{}` cleaner, simpler, faster from first principles]",
+                        b.indent, t, b.name
+                    ),
+                    format!("{}todo!(\"denoise {}\")", b.indent, b.name),
+                ],
+                "js" | "mjs" | "ts" | "tsx" => vec![
+                    format!(
+                        "{}// [DIFFUSION MASK t={:.2}: reconstruct `{}` cleaner, simpler, faster from first principles]",
+                        b.indent, t, b.name
+                    ),
+                    format!("{}throw new Error('denoise {}');", b.indent, b.name),
+                ],
+                _ => vec![format!(
+                    "{}/* [DIFFUSION MASK t={:.2}: reconstruct `{}` cleaner, simpler, faster from first principles] */",
+                    b.indent, t, b.name
+                )],
+            };
+            lines.splice(b.start..b.end, stub);
+            report.bytes_removed += removed_bytes;
+            report
+                .masked_blocks
+                .push(format!("{}:{} ({} lines erased)", rel, b.name, b.end - b.start));
+        }
+        let _ = fs::write(&p, lines.join("\n") + "\n");
+    }
+
+    Ok(report)
+}

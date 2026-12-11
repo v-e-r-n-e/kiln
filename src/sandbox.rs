@@ -127,7 +127,7 @@ pub fn detect_sandbox_backend(preferred: &str) -> String {
         }
     }
 
-    "local".to_string()
+    "none".to_string()
 }
 
 /// Fast CoW clone (APFS `cp -cR` on macOS, `--reflink=auto` on Linux) with recursive fallback.
@@ -182,6 +182,41 @@ pub fn copy_tree_cow(src: &Path, dst: &Path) -> Result<()> {
     }
 
     copy_dir_recursive(src, dst)
+}
+
+/// Atomically stage and promote `src` -> `dst` so an interrupted promotion never leaves `dst` empty or partial.
+pub fn promote_tree_atomic(src: &Path, dst: &Path) -> Result<()> {
+    let parent = dst.parent().unwrap_or_else(|| Path::new("."));
+    fs::create_dir_all(parent)?;
+    let stem = dst.file_name().and_then(|s| s.to_str()).unwrap_or("artifacts");
+    let pid = std::process::id();
+    let nonce = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.subsec_nanos())
+        .unwrap_or(0);
+    let stage = parent.join(format!(".{}.stage.{}.{}", stem, pid, nonce));
+    let backup = parent.join(format!(".{}.prev.{}.{}", stem, pid, nonce));
+
+    copy_tree_cow(src, &stage)?;
+    let had_dst = fs::symlink_metadata(dst).is_ok();
+    if had_dst {
+        if fs::symlink_metadata(&backup).is_ok() {
+            let _ = fs::remove_dir_all(&backup);
+            let _ = fs::remove_file(&backup);
+        }
+        fs::rename(dst, &backup)?;
+    }
+    if let Err(e) = fs::rename(&stage, dst) {
+        if had_dst && backup.exists() {
+            let _ = fs::rename(&backup, dst);
+        }
+        let _ = fs::remove_dir_all(&stage);
+        return Err(e.into());
+    }
+    if backup.exists() {
+        let _ = fs::remove_dir_all(&backup);
+    }
+    Ok(())
 }
 
 /// Fast multi-file repo clone: copies source files cleanly, skips `.git`/`target`/`.venv`/`.next`,
@@ -418,6 +453,9 @@ impl Sandbox {
         mcp_socket: Option<&Path>,
     ) -> Result<Self> {
         let backend = detect_sandbox_backend(&cfg.backend);
+        if backend == "none" {
+            bail!("No isolated OS sandbox backend (container, docker, or macOS seatbelt) was detected. Install Docker/Apple container or explicitly pass `--sandbox local` to run unsandboxed.");
+        }
         let host_inputs = fs::canonicalize(inputs_dir)?;
         fs::create_dir_all(work_dir)?;
         fs::create_dir_all(artifacts_dir)?;
@@ -706,9 +744,18 @@ impl Sandbox {
             lines.push(format!("(deny file-write* (subpath \"{}\"))", esc(csrc)));
         }
         if let Ok(real_home) = std::env::var("HOME") {
-            for secret_dir in [".ssh", ".aws", ".gnupg", ".config/gh", ".kube"] {
-                let sp = Path::new(&real_home).join(secret_dir);
-                if sp.exists() {
+            for secret_entry in [
+                ".ssh",
+                ".aws",
+                ".gnupg",
+                ".config/gh",
+                ".config/secrets",
+                ".kube",
+                ".kiln.env",
+                ".env",
+            ] {
+                let sp = Path::new(&real_home).join(secret_entry);
+                if fs::symlink_metadata(&sp).is_ok() {
                     lines.push(format!("(deny file-read* (subpath \"{}\"))", esc(&sp)));
                 }
             }
@@ -1035,12 +1082,11 @@ async fn run_child_with_timeout(mut cmd: Command, timeout: Duration) -> (i32, St
             let drain = Duration::from_millis(500);
             let out_res = tokio::time::timeout(drain, read_out).await;
             let err_res = tokio::time::timeout(drain, read_err).await;
-            if out_res.is_err() || err_res.is_err() {
-                if let Some(p) = pid {
-                    unsafe {
-                        libc::killpg(p as libc::pid_t, libc::SIGTERM);
-                        libc::killpg(p as libc::pid_t, libc::SIGKILL);
-                    }
+            // Always tear down the child process group so detached background helpers cannot
+            // outlive the sandbox exec call and race host reads/promotion!
+            if let Some(p) = pid {
+                unsafe {
+                    libc::killpg(p as libc::pid_t, libc::SIGKILL);
                 }
             }
             let out_b = out_res.ok().and_then(|r| r.ok()).unwrap_or_default();

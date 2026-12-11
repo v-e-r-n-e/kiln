@@ -6,6 +6,7 @@ mod mcp;
 mod ratchet;
 mod runner;
 mod sandbox;
+mod search;
 mod teach;
 mod tools;
 
@@ -20,10 +21,11 @@ use clap::{Parser, Subcommand};
 use tokio::sync::Semaphore;
 
 use crate::evolve::{render_evolve_table, run_evolve, EvolveSummary};
-use crate::llm::{LLMClient, DEFAULT_BASE_URL, DEFAULT_MODEL};
+use crate::llm::{resolve_base_url, resolve_model, LLMClient, DEFAULT_MODEL};
 use crate::ratchet::{render_ratchet_table, run_ratchet, RatchetSummary};
 use crate::runner::RunConfig;
-use crate::sandbox::{copy_tree_cow, default_exec_slots, SandboxConfig};
+use crate::sandbox::{default_exec_slots, promote_tree_atomic, SandboxConfig};
+use crate::search::{render_search_table, run_search, SearchSummary};
 use crate::teach::load_teaching_bundle;
 
 const SPEC_TEMPLATE: &str = r#"# Specification
@@ -79,12 +81,12 @@ enum Commands {
         #[arg(long)]
         filter: Option<String>,
     },
-    /// Run adversarial Ratchet rounds (default) or flat Best-of-N (--rounds 1)
+    /// Run a single verified pass (default: --rounds 1) or opt-in multi-round adversarial Ratchet (--rounds 3)
     Run {
         #[arg(default_value = ".")]
         dir: PathBuf,
-        /// Ratchet rounds (default 3; pass 1 for flat single-round Best-of-N)
-        #[arg(long, default_value_t = 3)]
+        /// Ratchet rounds (default 1: fast single-round verified run; pass 3 for adversarial Bar-Raiser rounds)
+        #[arg(long, default_value_t = 1)]
         rounds: usize,
         /// Parallel challengers per round
         #[arg(short = 'n', long = "runs", default_value_t = 3)]
@@ -125,14 +127,14 @@ enum Commands {
         /// Allow outbound network inside sandboxes
         #[arg(long)]
         allow_network: bool,
-        /// Max sawtooth epochs per challenger
-        #[arg(long, default_value_t = 6)]
+        /// Max epochs per challenger (default 1: single unbroken KV-cached context window)
+        #[arg(long, default_value_t = 1)]
         max_epochs: usize,
-        /// Max bash turns per epoch
+        /// Max tool turns per worker
         #[arg(long, default_value_t = 48)]
         max_turns: usize,
-        /// Sawtooth context cap triggering fresh-epoch reset (high default preserves KV cache; resets still fire on 3-strike tunneling)
-        #[arg(long, default_value_t = 128000)]
+        /// Per-epoch context ceiling (high default preserves KV cache without mid-task resets)
+        #[arg(long, default_value_t = 256000)]
         max_epoch_tokens: u64,
         /// Hard cumulative token cap per challenger run
         #[arg(long, default_value_t = 500000)]
@@ -164,6 +166,9 @@ enum Commands {
         /// Live-workspace mode: edit the host/container filesystem directly (do not require files in artifacts/)
         #[arg(long)]
         live_workspace: bool,
+        /// Enable optional Node.js `js_eval` Code Mode tool (off by default)
+        #[arg(long)]
+        code_mode: bool,
         /// Enable per-run prose Breaker pass inside each challenger
         #[arg(long)]
         breaker: bool,
@@ -192,29 +197,30 @@ enum Commands {
         /// Batch/run reference, e.g. 20261208-100524-ab1e/round-03/run-02
         run_ref: String,
     },
-    /// Run a MAP-Elites micro-agent evolutionary archive (mutation + crossover + periodic Bar-Raiser)
-    Evolve {
+    /// Evolutionary search (`kiln evo`) — Branch -> Deepen -> Replace speciation with Moths, Diffusion & Biomes
+    #[command(visible_alias = "evolve")]
+    Evo {
         #[arg(default_value = ".")]
         dir: PathBuf,
-        /// Total micro-agents to spawn across the archive (e.g. 30, 100, 1000)
-        #[arg(long, default_value_t = 30)]
-        ants: usize,
-        /// Simultaneous in-flight micro-agents (e.g. 16..32 on llm-hub Flare)
-        #[arg(short = 'j', long = "concurrency", default_value_t = 8)]
+        /// Total moths to spawn across the evolutionary archive (alias: --ants)
+        #[arg(long = "moths", visible_alias = "ants", default_value_t = 10)]
+        moths: usize,
+        /// Simultaneous in-flight moths
+        #[arg(short = 'j', long = "concurrency", default_value_t = 3)]
         concurrency: usize,
         /// Max simultaneous local CPU bash/check subprocesses
         #[arg(long)]
         exec_slots: Option<usize>,
-        /// Max bash turns per focused micro-ant (subtask/mutation)
-        #[arg(long, default_value_t = 14)]
-        ant_turns: usize,
-        /// Max bash turns for deep seed and macro-leap explorer ants
-        #[arg(long, default_value_t = 24)]
+        /// Max turns per focused moth (subtask/mutation; alias: --ant-turns)
+        #[arg(long = "moth-turns", visible_alias = "ant-turns", default_value_t = 22)]
+        moth_turns: usize,
+        /// Max turns for clean-room seeds, diffusion, distill, compose, and tabula-rasa moths
+        #[arg(long, default_value_t = 28)]
         seed_turns: usize,
-        /// Trigger an Executable Bar-Raiser environmental shift every K accepted mutations (0 = off)
-        #[arg(long, default_value_t = 12)]
+        /// Trigger an Executable Bar-Raiser shift every K accepted mutations (0 = off)
+        #[arg(long, default_value_t = 0)]
         raiser_every: usize,
-        /// Run Macro Sub-Task Coordinator every K completed ants to decompose bottlenecks & allocate ant budgets (0 = off)
+        /// Run Macro Profiler to decompose bottlenecks & allocate moth budgets (0 = off)
         #[arg(long, default_value_t = 4)]
         macro_every: usize,
         /// MAP-Elites lineage set: auto (detects KILN_SCORE) | app | opt
@@ -223,6 +229,15 @@ enum Commands {
         /// Pre-seed the archive from an existing artifacts/ directory
         #[arg(long)]
         seed_from: Option<PathBuf>,
+        /// Disable structural diffusion masking (for clean A/B ablations)
+        #[arg(long)]
+        no_diffusion: bool,
+        /// Disable environmental biome directives (for clean A/B ablations)
+        #[arg(long)]
+        no_biomes: bool,
+        /// Enable optional Node.js `js_eval` Code Mode tool (off by default)
+        #[arg(long)]
+        code_mode: bool,
         /// Micro-ant model ID
         #[arg(short = 'm', long)]
         model: Option<String>,
@@ -238,8 +253,8 @@ enum Commands {
         /// OS sandbox backend: auto | container | docker | seatbelt | local
         #[arg(long, default_value = "auto")]
         sandbox: String,
-        /// Max epoch context tokens per micro-ant
-        #[arg(long, default_value_t = 64000)]
+        /// Max context tokens per moth (single unbroken KV-cached window)
+        #[arg(long, default_value_t = 256000)]
         max_epoch_tokens: u64,
         /// Hard token budget across the entire evolutionary run
         #[arg(long, default_value_t = 15_000_000)]
@@ -266,6 +281,77 @@ enum Commands {
         #[arg(long)]
         mcp_config: Option<PathBuf>,
         /// Auto-promote the winning archive resident into project/artifacts/
+        #[arg(long)]
+        promote_best: bool,
+        /// Emit summary JSON to stdout
+        #[arg(long)]
+        json: bool,
+        /// Suppress live stderr logs
+        #[arg(short = 'q', long)]
+        quiet: bool,
+    },
+    /// Best-First Generative Graph Search (`kiln search` v1.1) — A*/PUCT frontier, UCB1 move bandit & hybrid profiled micro-agent nodes
+    Search {
+        #[arg(default_value = ".")]
+        dir: PathBuf,
+        /// Total graph node evaluations (default: 12 for 10-turn micro-agent mode; pass 50-60 with --node-turns 0)
+        #[arg(long, default_value_t = 12)]
+        budget: usize,
+        /// Simultaneous in-flight graph expansions
+        #[arg(short = 'j', long = "concurrency", default_value_t = 3)]
+        concurrency: usize,
+        /// Initial orthogonal clean-room Teleport roots
+        #[arg(long, default_value_t = 4)]
+        roots: usize,
+        /// Interactive tool turns per graph node (default: 10 micro-agent turns; set 0 for pure 1-shot patch mode)
+        #[arg(long, default_value_t = 10)]
+        node_turns: usize,
+        /// Max simultaneous local CPU bash/check subprocesses
+        #[arg(long)]
+        exec_slots: Option<usize>,
+        /// Pre-seed node-0000 from an existing artifacts/ directory
+        #[arg(long)]
+        seed_from: Option<PathBuf>,
+        /// Move-generator model ID
+        #[arg(short = 'm', long)]
+        model: Option<String>,
+        /// OpenAI-compatible API base URL
+        #[arg(long)]
+        base_url: Option<String>,
+        /// OS sandbox backend: auto | container | docker | seatbelt | local
+        #[arg(long, default_value = "auto")]
+        sandbox: String,
+        /// Container image for container/docker backends
+        #[arg(long, default_value = "python:3.12-slim")]
+        image: String,
+        /// Allow outbound network inside sandboxes
+        #[arg(long)]
+        allow_network: bool,
+        /// Optional pinned sampling temperature override
+        #[arg(long)]
+        temperature: Option<f64>,
+        /// Per-turn output token cap (0 = model default / uncapped thinking)
+        #[arg(long, default_value_t = 0)]
+        max_node_tokens: u64,
+        /// Reasoning effort for reasoning models: default | low | medium | high | none
+        #[arg(long, default_value = "default")]
+        reasoning_effort: String,
+        /// Hard cumulative token budget across the search
+        #[arg(long, default_value_t = 8_000_000)]
+        max_batch_tokens: u64,
+        /// Optional graceful wall-clock limit in seconds (exits search loop cleanly before auditing & promoting)
+        #[arg(long, default_value_t = 0)]
+        max_wall_s: u64,
+        /// Per-command timeout in seconds
+        #[arg(long, default_value_t = 60)]
+        cmd_timeout: u64,
+        /// Extra AGENTS.md file
+        #[arg(long)]
+        agents_file: Option<PathBuf>,
+        /// Extra Agent Skills directory (repeatable)
+        #[arg(long = "skills-dir")]
+        skills_dirs: Vec<PathBuf>,
+        /// Auto-promote the audited best node into project/artifacts/
         #[arg(long)]
         promote_best: bool,
         /// Emit summary JSON to stdout
@@ -354,7 +440,7 @@ fn cmd_promote(dir: &Path, run_ref: &str, to_stderr: bool) -> Result<()> {
     }
     let _ = &mut src_art;
     let dst_art = project_dir.join("artifacts");
-    copy_tree_cow(&src_art, &dst_art)?;
+    promote_tree_atomic(&src_art, &dst_art)?;
     if to_stderr {
         eprintln!("Promoted {} -> {}", src_art.display(), dst_art.display());
     } else {
@@ -377,7 +463,11 @@ fn cmd_inspect(dir: &Path, batch: Option<&str>) -> Result<()> {
                 .map(|e| e.path())
                 .filter(|p| p.is_dir() && p.join("summary.json").is_file())
                 .collect();
-            batches.sort();
+            batches.sort_by_key(|p| {
+                fs::metadata(p.join("summary.json"))
+                    .and_then(|m| m.modified())
+                    .unwrap_or(std::time::SystemTime::UNIX_EPOCH)
+            });
             batches
                 .last()
                 .cloned()
@@ -385,7 +475,9 @@ fn cmd_inspect(dir: &Path, batch: Option<&str>) -> Result<()> {
         }
     };
     let raw = fs::read_to_string(batch_dir.join("summary.json"))?;
-    if let Ok(evo) = serde_json::from_str::<EvolveSummary>(&raw) {
+    if let Ok(srch) = serde_json::from_str::<SearchSummary>(&raw) {
+        println!("{}", render_search_table(&srch));
+    } else if let Ok(evo) = serde_json::from_str::<EvolveSummary>(&raw) {
         println!("{}", render_evolve_table(&evo));
     } else {
         let summary: RatchetSummary = serde_json::from_str(&raw)?;
@@ -413,9 +505,7 @@ async fn real_main() -> Result<ExitCode> {
             Ok(ExitCode::SUCCESS)
         }
         Commands::Models { base_url, filter } => {
-            let url = base_url
-                .or_else(|| std::env::var("KILN_BASE_URL").ok())
-                .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
+            let url = resolve_base_url(base_url);
             let client = LLMClient::new(DEFAULT_MODEL, url, None, None)?;
             let ids = client.list_models().await?;
             let flt = filter.unwrap_or_default().to_ascii_lowercase();
@@ -434,17 +524,20 @@ async fn real_main() -> Result<ExitCode> {
             cmd_promote(&dir, &run_ref, false)?;
             Ok(ExitCode::SUCCESS)
         }
-        Commands::Evolve {
+        Commands::Evo {
             dir,
-            ants,
+            moths,
             concurrency,
             exec_slots,
-            ant_turns,
+            moth_turns,
             seed_turns,
             raiser_every,
             macro_every,
             niches,
             seed_from,
+            no_diffusion,
+            no_biomes,
+            code_mode,
             model,
             raiser_model,
             anchor,
@@ -463,26 +556,24 @@ async fn real_main() -> Result<ExitCode> {
             json: json_out,
             quiet,
         } => {
-            let url = base_url
-                .or_else(|| std::env::var("KILN_BASE_URL").ok())
-                .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
-            let ant_model = model
-                .or_else(|| std::env::var("KILN_MODEL").ok())
-                .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+            let url = resolve_base_url(base_url);
+            let ant_model = resolve_model(model, &url);
             let r_model = raiser_model.unwrap_or_else(|| ant_model.clone());
             let slots = exec_slots.unwrap_or_else(default_exec_slots).max(1);
             let base_llm = LLMClient::new(&ant_model, &url, None, None)?;
             let raiser_llm = base_llm.clone_with_model(&r_model, Some(0.2));
 
             let cfg = RunConfig {
-                max_epochs: 2,
-                max_turns_per_epoch: seed_turns.max(ant_turns),
+                max_epochs: 1,
+                max_turns_per_epoch: seed_turns.max(moth_turns),
                 max_epoch_tokens,
                 max_total_tokens: 4_000_000,
                 max_wall_s: if max_wall_s > 0 { Some(max_wall_s) } else { None },
                 live_workspace: false,
+                code_mode,
                 breaker: false,
                 max_breaker_rounds: 0,
+                live_tokens: None,
                 sandbox: SandboxConfig {
                     backend: sandbox,
                     image: "python:3.12-slim".to_string(),
@@ -514,11 +605,11 @@ async fn real_main() -> Result<ExitCode> {
                 base_llm,
                 raiser_llm,
                 cfg,
-                ants.max(1),
+                moths.max(1),
                 concurrency.max(1),
                 slots,
-                ant_turns.max(2),
-                seed_turns.max(ant_turns.max(2)),
+                moth_turns.max(2),
+                seed_turns.max(moth_turns.max(2)),
                 raiser_every,
                 macro_every,
                 niches,
@@ -526,6 +617,8 @@ async fn real_main() -> Result<ExitCode> {
                 seed_abs.as_deref(),
                 max_batch_tokens,
                 promote_best,
+                !no_diffusion,
+                !no_biomes,
                 quiet,
                 Some(teaching),
             )
@@ -553,6 +646,112 @@ async fn real_main() -> Result<ExitCode> {
             }
 
             Ok(if summary.best_ant_id.is_some() {
+                ExitCode::SUCCESS
+            } else {
+                ExitCode::from(1)
+            })
+        }
+        Commands::Search {
+            dir,
+            budget,
+            concurrency,
+            roots,
+            node_turns,
+            exec_slots,
+            seed_from,
+            model,
+            base_url,
+            sandbox,
+            image,
+            allow_network,
+            temperature,
+            max_node_tokens,
+            reasoning_effort,
+            max_batch_tokens,
+            max_wall_s,
+            cmd_timeout,
+            agents_file,
+            skills_dirs,
+            promote_best,
+            json: json_out,
+            quiet,
+        } => {
+            let url = resolve_base_url(base_url);
+            let search_model = resolve_model(model, &url);
+            let slots = exec_slots.unwrap_or_else(default_exec_slots).max(1);
+            let base_llm = LLMClient::new(&search_model, &url, None, temperature)?
+                .with_generation_limits(
+                    if max_node_tokens > 0 { Some(max_node_tokens) } else { None },
+                    Some(reasoning_effort),
+                );
+
+            let cfg = RunConfig {
+                max_epochs: 1,
+                max_turns_per_epoch: node_turns,
+                max_epoch_tokens: 256_000,
+                max_total_tokens: 500_000,
+                max_wall_s: if max_wall_s > 0 { Some(max_wall_s) } else { None },
+                live_workspace: false,
+                code_mode: false,
+                breaker: false,
+                max_breaker_rounds: 0,
+                live_tokens: None,
+                sandbox: SandboxConfig {
+                    backend: sandbox,
+                    image,
+                    allow_network,
+                    cmd_timeout_s: cmd_timeout,
+                    max_output_lines: 100,
+                    max_output_chars: 6000,
+                    cpus: 2,
+                    memory: "2g".to_string(),
+                    exec_slots: Arc::new(Semaphore::new(slots)),
+                },
+            };
+
+            let project_abs = fs::canonicalize(&dir)?;
+            let extra_agents = agents_file.map(|p| expand_tilde(&p));
+            let extra_skills: Vec<PathBuf> = skills_dirs.iter().map(|p| expand_tilde(p)).collect();
+            let teaching = load_teaching_bundle(
+                &project_abs,
+                &project_abs.join("inputs"),
+                extra_agents.as_deref(),
+                &extra_skills,
+                None,
+            )?;
+
+            let seed_abs = seed_from.map(|p| expand_tilde(&p));
+            let summary = run_search(
+                &project_abs,
+                base_llm,
+                cfg,
+                budget.max(1),
+                concurrency.max(1),
+                roots.max(1),
+                seed_abs.as_deref(),
+                max_batch_tokens,
+                promote_best,
+                quiet,
+                Some(teaching),
+            )
+            .await?;
+
+            if json_out {
+                println!("{}", serde_json::to_string_pretty(&summary)?);
+            } else {
+                println!();
+                println!("{}", render_search_table(&summary));
+                println!(
+                    "\nDetails: {}",
+                    project_abs
+                        .join("runs")
+                        .join(&summary.batch_id)
+                        .join("summary.md")
+                        .display()
+                );
+            }
+
+            Ok(if summary.best_node_id.is_some() {
                 ExitCode::SUCCESS
             } else {
                 ExitCode::from(1)
@@ -587,18 +786,15 @@ async fn real_main() -> Result<ExitCode> {
             skills_dirs,
             mcp_config,
             live_workspace,
+            code_mode,
             breaker,
             no_judge,
             promote_best,
             json: json_out,
             quiet,
         } => {
-            let url = base_url
-                .or_else(|| std::env::var("KILN_BASE_URL").ok())
-                .unwrap_or_else(|| DEFAULT_BASE_URL.to_string());
-            let chal_model = model
-                .or_else(|| std::env::var("KILN_MODEL").ok())
-                .unwrap_or_else(|| DEFAULT_MODEL.to_string());
+            let url = resolve_base_url(base_url);
+            let chal_model = resolve_model(model, &url);
             let r_model = raiser_model
                 .or(judge_model)
                 .unwrap_or_else(|| chal_model.clone());
@@ -614,8 +810,10 @@ async fn real_main() -> Result<ExitCode> {
                 max_total_tokens,
                 max_wall_s: if max_wall_s > 0 { Some(max_wall_s) } else { None },
                 live_workspace,
+                code_mode,
                 breaker,
                 max_breaker_rounds: 1,
+                live_tokens: None,
                 sandbox: SandboxConfig {
                     backend: sandbox,
                     image,
@@ -1082,6 +1280,7 @@ mod tests {
                 subtasks: Vec::new(),
                 profile_md: String::new(),
                 last_profiled_ant_id: None,
+                last_profiled_score: None,
                 composed_pairs: HashSet::new(),
                 nursery_waves_left: 0,
                 ants_spent: 6,
@@ -1100,6 +1299,7 @@ mod tests {
                 subtasks: Vec::new(),
                 profile_md: String::new(),
                 last_profiled_ant_id: None,
+                last_profiled_score: None,
                 composed_pairs: HashSet::new(),
                 nursery_waves_left: 1, // protected nursery!
                 ants_spent: 1,
@@ -1124,5 +1324,131 @@ mod tests {
         );
         assert_eq!(parsed.len(), 2);
         assert_eq!(parsed[0].0, "spectral-fft");
+    }
+
+    #[test]
+    fn test_openrouter_reasoning_and_default_model() {
+        use crate::llm::{parse_response, resolve_model, OPENROUTER_BASE_URL, OPENROUTER_DEFAULT_MODEL};
+        assert_eq!(
+            resolve_model(None, OPENROUTER_BASE_URL),
+            OPENROUTER_DEFAULT_MODEL
+        );
+        let raw = serde_json::json!({
+            "choices": [{
+                "message": {
+                    "role": "assistant",
+                    "content": "done",
+                    "reasoning": "step 1 -> step 2",
+                    "reasoning_details": [{"type": "reasoning.text", "text": "step 1"}]
+                }
+            }],
+            "usage": {"prompt_tokens": 100, "completion_tokens": 20, "total_tokens": 120}
+        });
+        let resp = parse_response(&raw, &[]).unwrap();
+        assert_eq!(resp.raw_message["reasoning"], "step 1 -> step 2");
+        assert!(resp.raw_message["reasoning_details"].is_array());
+    }
+
+    #[test]
+    fn test_structural_diffusion_and_spec_audit_v08() {
+        use crate::evolve::parse_spec_audit_verdict;
+        use crate::tools::apply_structural_diffusion;
+
+        let (ok1, _) = parse_spec_audit_verdict("VERDICT: PASS\nREASON: Legit C SIMD kernel.");
+        assert!(ok1);
+        let (ok2, reason2) = parse_spec_audit_verdict(
+            "VERDICT: CHEAT\nREASON: Returns np.zeros((nv, 2)) instead of Voronoi vertices.",
+        );
+        assert!(!ok2);
+        assert!(reason2.contains("np.zeros"));
+
+        let td = std::env::temp_dir().join(format!("kiln-v08-diff-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&td);
+        let src = td.join("src");
+        let dst = td.join("dst");
+        fs::create_dir_all(&src).unwrap();
+        fs::write(
+            src.join("engine.py"),
+            "import math\n\ndef alpha(x):\n    a = x + 1\n    b = a * 2\n    c = b - 3\n    d = c * c\n    return d\n\ndef beta(y):\n    u = y + 2\n    v = u * 3\n    w = v - 4\n    z = w * w\n    return z\n",
+        )
+        .unwrap();
+        fs::write(src.join("stale.so"), b"ELF").unwrap();
+
+        let rep = apply_structural_diffusion(&src, &dst, 0.50, 42).unwrap();
+        assert_eq!(rep.total_blocks, 2);
+        assert_eq!(rep.masked_blocks.len(), 1);
+        assert!(!dst.join("stale.so").exists(), "stale binary must be purged");
+        let out = fs::read_to_string(dst.join("engine.py")).unwrap();
+        assert!(out.contains("import math"));
+        assert!(out.contains("def alpha(x):") && out.contains("def beta(y):"));
+        assert!(out.contains("[DIFFUSION MASK t=0.50:"));
+        let _ = fs::remove_dir_all(&td);
+    }
+
+    #[test]
+    fn test_atomic_promote_and_strict_host_credential_binding() {
+        use crate::sandbox::promote_tree_atomic;
+        let td = std::env::temp_dir().join(format!("kiln-v081-prom-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&td);
+        let old_dir = td.join("artifacts");
+        let new_dir = td.join("winner");
+        fs::create_dir_all(&old_dir).unwrap();
+        fs::create_dir_all(&new_dir).unwrap();
+        fs::write(old_dir.join("v.txt"), "old").unwrap();
+        fs::write(new_dir.join("v.txt"), "new").unwrap();
+        promote_tree_atomic(&new_dir, &old_dir).unwrap();
+        assert_eq!(fs::read_to_string(old_dir.join("v.txt")).unwrap(), "new");
+        let _ = fs::remove_dir_all(&td);
+
+        use crate::llm::worker_tool_schemas;
+        let default_tools = worker_tool_schemas(false);
+        let names: Vec<&str> = default_tools
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter_map(|t| t["function"]["name"].as_str())
+            .collect();
+        assert_eq!(names, vec!["bash", "read_file", "edit_file"]);
+        let cm_tools = worker_tool_schemas(true);
+        assert_eq!(cm_tools.as_array().unwrap().len(), 4);
+    }
+
+    #[test]
+    fn test_cli_search_subcommand_parsing() {
+        let cli = Cli::try_parse_from([
+            "kiln",
+            "search",
+            ".",
+            "--budget",
+            "45",
+            "-j",
+            "8",
+            "--roots",
+            "6",
+            "--sandbox",
+            "local",
+            "--promote-best",
+            "--json",
+        ])
+        .expect("kiln search CLI flags should parse");
+        match cli.command {
+            Commands::Search {
+                budget,
+                concurrency,
+                roots,
+                sandbox,
+                promote_best,
+                json,
+                ..
+            } => {
+                assert_eq!(budget, 45);
+                assert_eq!(concurrency, 8);
+                assert_eq!(roots, 6);
+                assert_eq!(sandbox, "local");
+                assert!(promote_best);
+                assert!(json);
+            }
+            _ => panic!("expected Commands::Search"),
+        }
     }
 }

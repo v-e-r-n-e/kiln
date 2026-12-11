@@ -1,6 +1,6 @@
 [package]
 name = "kiln"
-version = "0.7.1"
+version = "1.1.0"
 edition = "2021"
 description = "Zero-chat, bash-native OS reconciler with Monotonic Ratchet & Executable Bar-Raiser"
 

@@ -64,6 +64,30 @@ UNSEEN4: list[dict[str, Any]] = [
     {"id": "matrix_exponential", "n": 150, "domain": "linalg"},
 ]
 
+# 8 genuinely unseen AlgoTune tasks across 6 domains (never inspected during kiln development)
+UNSEEN8: list[dict[str, Any]] = UNSEEN4 + [
+    {"id": "max_flow_min_cost", "n": 35, "domain": "combinatorics"},
+    {"id": "fft_convolution", "n": 150000, "domain": "signal"},
+    {"id": "count_connected_components", "n": 800, "domain": "graph"},
+    {"id": "voronoi_diagram", "n": 2000, "domain": "geometry"},
+]
+
+# 12 audited AlgoTune tasks across 8 domains (strict exact/numerical verifiers — excludes shape-only voronoi_diagram)
+BENCH12: list[dict[str, Any]] = [
+    {"id": "pagerank", "n": 600, "domain": "graph"},
+    {"id": "kmeans", "n": 100, "domain": "ml"},
+    {"id": "pde_heat1d", "n": 5, "domain": "pde"},
+    {"id": "matrix_exponential", "n": 150, "domain": "linalg"},
+    {"id": "max_flow_min_cost", "n": 35, "domain": "combinatorics"},
+    {"id": "fft_convolution", "n": 150000, "domain": "signal"},
+    {"id": "count_connected_components", "n": 800, "domain": "graph"},
+    {"id": "shortest_path_dijkstra", "n": 220, "domain": "graph"},
+    {"id": "stable_matching", "n": 750, "domain": "combinatorics"},
+    {"id": "ode_lorenz96_nonchaotic", "n": 15, "domain": "ode"},
+    {"id": "psd_cone_projection", "n": 260, "domain": "linalg"},
+    {"id": "polynomial_real", "n": 220, "domain": "numerical"},
+]
+
 
 EVAL_WORKER_PY = r'''#!/usr/bin/env python3
 """Standalone AlgoTune task evaluator (dev inside sandbox or held-out test on host)."""
@@ -460,6 +484,27 @@ def run_single_shot(task: dict[str, Any], proj_dir: Path, base_url: str, model: 
         return 0, 0, f"single-shot API error: {e}"
 
 
+def _lookup_secret(name: str) -> str:
+    val = os.environ.get(name, "").strip()
+    if val:
+        return val
+    home = Path.home()
+    for rel in [".kiln.env", ".config/secrets/env", ".env"]:
+        p = home / rel
+        if p.is_file():
+            for line in p.read_text(encoding="utf-8", errors="replace").splitlines():
+                s = line.strip()
+                if s.startswith("export "):
+                    s = s[7:].strip()
+                if "=" in s:
+                    k, v = s.split("=", 1)
+                    if k.strip() == name:
+                        v = v.strip().strip('"').strip("'").strip()
+                        if v:
+                            return v
+    return ""
+
+
 def run_claude_code(
     task: dict[str, Any],
     proj_dir: Path,
@@ -468,13 +513,22 @@ def run_claude_code(
     max_wall_s: int,
     env: dict[str, str],
 ) -> tuple[int, int, float, str]:
-    """Run real `claude` CLI against Flare's native Anthropic /v1/messages endpoint."""
+    """Run stock `claude` CLI against an Anthropic-compatible endpoint (Fireworks or local Flare)."""
     anthropic_base = base_url.rstrip("/")
     if anthropic_base.endswith("/v1"):
         anthropic_base = anthropic_base[:-3]
     cc_env = env.copy()
     cc_env["ANTHROPIC_BASE_URL"] = anthropic_base
-    cc_env["ANTHROPIC_API_KEY"] = "local"
+    if "fireworks.ai" in base_url:
+        fw_key = _lookup_secret("FIREWORKS_API_KEY")
+        cc_env["ANTHROPIC_AUTH_TOKEN"] = fw_key
+        cc_env["ANTHROPIC_API_KEY"] = fw_key
+    elif "openrouter.ai" in base_url:
+        or_key = _lookup_secret("OPENROUTER_API_KEY")
+        cc_env["ANTHROPIC_AUTH_TOKEN"] = or_key
+        cc_env["ANTHROPIC_API_KEY"] = or_key
+    else:
+        cc_env["ANTHROPIC_API_KEY"] = "local"
     cc_env["ANTHROPIC_MODEL"] = model
     cc_env["ANTHROPIC_DEFAULT_SONNET_MODEL"] = model
     cc_env["ANTHROPIC_DEFAULT_OPUS_MODEL"] = model
@@ -527,7 +581,9 @@ def run_claude_code(
 
     if log_path.is_file():
         raw_log = log_path.read_text(encoding="utf-8", errors="replace")
-        seen_msg_ids: set[str] = set()
+        # Track max(in_t, out_t) per message id so streaming updates never get dropped by early 0-token stubs!
+        msg_usage: dict[str, tuple[int, int]] = {}
+        anon_idx = 0
         res_comp = 0
         res_tot = 0
         for line in raw_log.splitlines():
@@ -544,21 +600,20 @@ def run_claude_code(
                     res_tot = max(res_tot, in_t + out_t)
                 elif ev.get("type") == "assistant":
                     msg = ev.get("message") or {}
-                    mid = msg.get("id") or ""
-                    if mid and mid in seen_msg_ids:
-                        continue
-                    if mid:
-                        seen_msg_ids.add(mid)
+                    mid = msg.get("id") or f"anon_{anon_idx}"
+                    anon_idx += 1
                     u = msg.get("usage") or {}
                     if u:
                         out_t = int(u.get("output_tokens") or 0)
                         in_t = int(u.get("input_tokens") or 0) + int(u.get("cache_read_input_tokens") or 0) + int(u.get("cache_creation_input_tokens") or 0)
-                        comp_tok += out_t
-                        tot_tok += in_t + out_t
+                        prev_in, prev_out = msg_usage.get(mid, (0, 0))
+                        msg_usage[mid] = (max(prev_in, in_t), max(prev_out, out_t))
             except Exception:
                 pass
+        comp_tok = sum(v[1] for v in msg_usage.values())
+        tot_tok = sum(v[0] + v[1] for v in msg_usage.values())
         if res_comp > 0:
-            comp_tok = res_comp
+            comp_tok = max(comp_tok, res_comp)
             tot_tok = max(tot_tok, res_tot)
         for m in re.finditer(r"KILN_SCORE:\s*([0-9]+(?:\.[0-9]+)?)", raw_log):
             dev_score = max(dev_score, float(m.group(1)))
@@ -638,6 +693,10 @@ def run_one_task(
     max_wall_s: int,
     evolve_ants: int,
     evolve_conc: int,
+    search_roots: int = 8,
+    reasoning_effort: str = "default",
+    node_turns: int = 6,
+    max_node_tokens: int = 0,
 ) -> dict[str, Any]:
     tid = task["id"]
     proj_dir = out_root / "tasks" / tid
@@ -711,15 +770,15 @@ def run_one_task(
             hard_timeout = (max_wall_s * 3) + 240
         elif mode == "evolve":
             cmd = [
-                "kiln", "evolve", str(proj_dir),
+                "kiln", "evo", str(proj_dir),
                 "--sandbox", sandbox,
                 "--base-url", base_url,
                 "-m", model,
-                "--ants", str(evolve_ants),
+                "--moths", str(evolve_ants),
                 "-j", str(evolve_conc),
                 "--exec-slots", str(exec_slots),
-                "--ant-turns", "22",
-                "--seed-turns", "28",
+                "--moth-turns", "16",
+                "--seed-turns", "22",
                 "--macro-every", str(max(3, evolve_conc)),
                 "--niches", "opt",
                 "--raiser-every", "0",
@@ -733,18 +792,51 @@ def run_one_task(
                 "--quiet",
             ]
             hard_timeout = (max_wall_s * (math.ceil(evolve_ants / max(1, evolve_conc)) + 4)) + 600
+        elif mode == "search":
+            cmd = [
+                "kiln", "search", str(proj_dir),
+                "--sandbox", sandbox,
+                "--base-url", base_url,
+                "-m", model,
+                "--budget", str(evolve_ants),
+                "-j", str(evolve_conc),
+                "--roots", str(search_roots),
+                "--node-turns", str(node_turns),
+                "--max-node-tokens", str(max_node_tokens),
+                "--exec-slots", str(exec_slots),
+                "--max-batch-tokens", "8000000",
+                "--max-wall-s", str(max_wall_s),
+                "--reasoning-effort", reasoning_effort,
+                "--cmd-timeout", "55",
+                "--promote-best",
+                "--json",
+                "--quiet",
+            ]
+            hard_timeout = max(max_wall_s + 360, 900)
         else:
             raise ValueError(f"Unknown mode: {mode}")
 
         try:
             proc = subprocess.run(cmd, capture_output=True, text=True, timeout=hard_timeout, env=env)
+            if proc.returncode != 0 and not proc.stdout.strip():
+                err_tail = (proc.stderr or "").strip()[-600:]
+                extra_note = f"rc={proc.returncode}: {err_tail[:180]}"
+                print(f"[{tid:24s}] STDERR (rc={proc.returncode}):\n{err_tail}", file=sys.stderr, flush=True)
             try:
                 meta = json.loads(proc.stdout)
                 tot_tok = int(meta.get("total_tokens") or 0)
-                if mode == "evolve":
+                if mode in ("evolve", "search"):
                     dev_score = float(meta.get("best_score") or 0.0)
-                    # All-inclusive completion tokens (ants + Breeder + Macro Profiler + Bar-Raiser + Judge)
+                    # All-inclusive completion tokens (moths/nodes + audit + helpers)
                     comp_tok = int(meta.get("total_completion_tokens") or 0)
+                    if mode == "search":
+                        extra_note = (
+                            f"nodes={meta.get('nodes_evaluated', 0)} "
+                            f"valid={meta.get('nodes_valid', 0)} "
+                            f"dup={meta.get('duplicates_skipped', 0)} "
+                            f"depth={meta.get('max_depth', 0)} "
+                            f"roots={meta.get('roots_explored', 0)}"
+                        )
                 else:
                     for rd in (meta.get("rounds") or []):
                         for r in (rd.get("runs") or []):
@@ -794,7 +886,7 @@ def gmean(vals: list[float]) -> float:
 
 def main() -> int:
     ap = argparse.ArgumentParser(description="AlgoTune continuous-score benchmark for kiln on DS4.1 Flash")
-    ap.add_argument("--mode", choices=["single", "iso", "ratchet", "evolve", "claude-code", "claude-code-bok"], default="evolve")
+    ap.add_argument("--mode", choices=["single", "iso", "ratchet", "evolve", "search", "claude-code", "claude-code-bok"], default="evolve")
     ap.add_argument("--sandbox", default="auto")
     ap.add_argument("--base-url", default="http://llm-hub:8000/v1")
     ap.add_argument("--model", default="DeepSeek-V4.1-Flash")
@@ -803,7 +895,11 @@ def main() -> int:
     ap.add_argument("--max-wall-s", type=int, default=180)
     ap.add_argument("--evolve-ants", type=int, default=12)
     ap.add_argument("--evolve-conc", type=int, default=4)
-    ap.add_argument("--suite", choices=["core12", "unseen4"], default="core12")
+    ap.add_argument("--search-roots", type=int, default=8)
+    ap.add_argument("--reasoning-effort", default="default")
+    ap.add_argument("--node-turns", type=int, default=6)
+    ap.add_argument("--max-node-tokens", type=int, default=0)
+    ap.add_argument("--suite", choices=["core12", "unseen4", "unseen8", "bench12"], default="core12")
     ap.add_argument("--ids", help="Optional comma-separated subset of task IDs")
     ap.add_argument("--out-dir", default=str(BENCH_DIR / "runs"))
     args = ap.parse_args()
@@ -816,7 +912,11 @@ def main() -> int:
         return 1
 
     wanted = set(x.strip() for x in args.ids.split(",") if x.strip()) if args.ids else None
-    pool_tasks = UNSEEN4 if args.suite == "unseen4" else ALGOCORE12
+    pool_tasks = (
+        BENCH12
+        if args.suite == "bench12"
+        else (UNSEEN8 if args.suite == "unseen8" else (UNSEEN4 if args.suite == "unseen4" else ALGOCORE12))
+    )
     tasks = [t for t in pool_tasks if not wanted or t["id"] in wanted]
     if not tasks:
         print("No matching AlgoTune tasks!", file=sys.stderr)
@@ -852,6 +952,10 @@ def main() -> int:
                 args.max_wall_s,
                 args.evolve_ants,
                 args.evolve_conc,
+                args.search_roots,
+                args.reasoning_effort,
+                args.node_turns,
+                args.max_node_tokens,
             )
             for t in tasks
         ]
